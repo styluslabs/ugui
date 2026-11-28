@@ -3,9 +3,20 @@
 //  (in std::u32string) with stb_textedit, converting to/from UTF-8 as needed.
 // - some options for direct UTF-8 support: https://github.com/nothings/stb/issues/188
 // - refs: https://github.com/ocornut/imgui/blob/master/imgui_widgets.cpp
+// Layout: text is split into rows (Row): one for single-line edit; for multi-line, one per line, w/ lines
+//  wider than the edit wrapped at spaces (or anywhere, if no spaces).  Glyph positions are measured w/ hard
+//  line breaks only (measureText()), then rows are determined from them (layoutRows()), and each row (split
+//  at selection bounds) is rendered as <tspan>s w/ explicit x, y (buildTextNodes()).  Selection background,
+//  text, and cursor are all in "text coords" (see textedit.h) in .textedit-body, which TextEdit positions
+//  itself; .textbox-content is translated to scroll.
+// stb_textedit handles editing, undo, and mouse clicks (via stbLayout() and stbCharWidth(), which describe
+//  rows); for multi-line, Home/End/Up/Down/PageUp/PageDown are handled here, since stb_textedit treats each
+//  line (between '\n's) as a row for some of these
 
 #include <stdlib.h>
 #include <ctype.h>  // isspace
+#include <cmath>
+#include <algorithm>
 #include <locale>         // std::wstring_convert
 #include <codecvt>        // std::codecvt_utf8
 
@@ -43,13 +54,19 @@
 #define STB_TEXTEDIT_K_INSERT          (KEYDOWN_BIT | SDLK_INSERT)
 #define STB_TEXTEDIT_K_WORDLEFT        (STB_TEXTEDIT_K_LEFT  | STB_TEXTEDIT_K_CONTROL)
 #define STB_TEXTEDIT_K_WORDRIGHT       (STB_TEXTEDIT_K_RIGHT | STB_TEXTEDIT_K_CONTROL)
-#define STB_TEXTEDIT_K_PGUP            (KEYDOWN_BIT | SDLK_PAGEUP) // -- not implemented?
-#define STB_TEXTEDIT_K_PGDOWN          (KEYDOWN_BIT | SDLK_PAGEDOWN) // -- not implemented?
+#define STB_TEXTEDIT_K_PGUP            (KEYDOWN_BIT | SDLK_PAGEUP)
+#define STB_TEXTEDIT_K_PGDOWN          (KEYDOWN_BIT | SDLK_PAGEDOWN)
 
 #define STB_TEXTEDIT_IMPLEMENTATION
 #include "stb/stb_textedit.h"
 
 int TextEdit::defaultMaxLength = 256;
+// selection is passed to IME as 16 bit values (see IME_TEXT_UPDATE)
+int TextEdit::defaultMultilineMaxLength = 65535;
+
+static constexpr real cursorWidth = 2;  // space reserved for cursor at end of text
+static constexpr real vInset = 2;  // see docext->onApplyLayout
+static constexpr real padX = 6;  // padding left and right of text
 
 TextEdit::TextEdit(SvgNode* n) : TextBox(n)
 {
@@ -58,8 +75,12 @@ TextEdit::TextEdit(SvgNode* n) : TextBox(n)
   cursor = new Widget(containerNode()->selectFirst(".text-cursor"));
   cursorHandle = new AbsPosWidget(containerNode()->selectFirst(".selend-handle"));
   selStartHandle = new AbsPosWidget(containerNode()->selectFirst(".selstart-handle"));
-  selectionBGRect = static_cast<SvgRect*>(containerNode()->selectFirst(".text-selection-bg"));
+  selectionBG = static_cast<SvgPath*>(containerNode()->selectFirst(".text-selection-bg"));
   emptyTextNode = static_cast<SvgText*>(containerNode()->selectFirst(".textedit-empty-text"));
+  anchorRect = static_cast<SvgRect*>(containerNode()->selectFirst(".textedit-anchor"));
+  sizeRect = static_cast<SvgRect*>(containerNode()->selectFirst(".textedit-size-rect"));
+  baseHeight = sizeRect->getRect().height();
+  rows.push_back(Row{0, 0, 0});
 
   stb_textedit_initialize_state(&stbState, true);  // single line = true
   addHandler([this](SvgGui* gui, SDL_Event* event){ return sdlEventFn(gui, event); });
@@ -74,30 +95,36 @@ TextEdit::TextEdit(SvgNode* n) : TextBox(n)
   ctxSelAll = createToolbutton(NULL, "Select All", true);
   ctxSelAll->onClicked = [this](){ selectAll(); showMenu(window()->gui()); };
   ctxCut = createToolbutton(NULL, "Cut", true);
-  ctxCut->onClicked = [this](){ doCut(true); doUpdate(); };
+  ctxCut->onClicked = [this](){ cut(true); };
   ctxCopy = createToolbutton(NULL, "Copy", true);
-  ctxCopy->onClicked = [this](){ doCopy(true); };
+  ctxCopy->onClicked = [this](){ copy(true); };
   ctxPaste = createToolbutton(NULL, "Paste", true);
-  ctxPaste->onClicked = [this](){ doPaste(); doUpdate(); };
+  ctxPaste->onClicked = [this](){ paste(); };
   contextMenu->addItem(ctxSelAll);
   contextMenu->addItem(ctxCut);
   contextMenu->addItem(ctxCopy);
   contextMenu->addItem(ctxPaste);
 
-  // code for scrolling text wider than box - taken from ScrollWidget
-  Widget* contents = selectFirst(".textbox-content");
+  // code for scrolling text larger than box - taken from ScrollWidget
+  contents = selectFirst(".textbox-content");
   Widget* docext = selectFirst(".textbox-container");
   contents->setLayoutIsolate(true);
   ASSERT(docext->node->type() == SvgNode::DOC);
   SvgDocument* doc = static_cast<SvgDocument*>(docext->node);
   docext->addWidget(contextMenu);
 
-  docext->onPrepareLayout = [this, doc, contents](){
+  docext->onPrepareLayout = [this, doc](){
+    inLayout = true;
+    // font may have changed
+    real a = 0, h = 0, sw = 0;
+    SvgDocument::sharedBoundsCalc->textMetrics(textNode, &a, NULL, &h, &sw);
+    if(a != ascent || h != lineHeight || sw != fontSampleW) {
+      textChanged = std::max(textChanged, int(LAYOUT_TEXT_CHANGE));
+      doUpdate();
+    }
+
     // container fits contents horizontally
     bool hfit = doc->width().isPercent() && (layBehave & LAY_HFILL) != LAY_HFILL;
-    // container fits contents vertically
-    bool vfit = true; // doc->height().isPercent() && (layBehave & LAY_VFILL) != LAY_VFILL;
-
     contents->setLayoutTransform(Transform2D());
     // prevent use of child bounds for doc ... doc width and height will be set anyway in onApplyLayout
     if(doc->width().isPercent() || doc->height().isPercent()) {
@@ -108,37 +135,64 @@ TextEdit::TextEdit(SvgNode* n) : TextBox(n)
     }
 
     Rect bbox = contents->node->bounds();
-    return Rect::wh(hfit ? bbox.width() : 0, vfit ? bbox.height() : 0);
+    inLayout = false;
+    // multi-line: container is not vfill unless maxRows < 0 (see setMultiline()), so this sets (min) height
+    appliedRows = maxRows < 0 ? minRows : visibleRows();
+    real viewh = isMultiline() ? appliedRows*lineHeight + 2*padY : baseHeight;
+    if(sizeRect->getRect().height() != viewh)
+      sizeRect->setRect(Rect::wh(sizeRect->getRect().width(), viewh));
+    return Rect::wh(hfit ? bbox.width() : 0, viewh + (isMultiline() ? 2*vInset : 0));
   };
 
-  docext->onApplyLayout = [this, doc, docext, contents](const Rect& src, const Rect& dest){
+  docext->onApplyLayout = [this, doc, docext](const Rect& src, const Rect& dest0){
+    inLayout = true;
+    // multi-line: inset vertically so text scrolled out of view isn't drawn over .inputbox-bg stroke (CSS sets
+    //  horizontal margin of .textbox-container for this, but we can't override CSS w/ margin attribute)
+    Rect dest = isMultiline() ? Rect(dest0).pad(0, -vInset) : dest0;
     Rect desttfd = doc->totalTransform().inverse().mapRect(dest);
     doc->setWidth(desttfd.width());
     doc->setHeight(desttfd.height());
+    real prevw = viewRect.width();
+    viewRect = desttfd.toSize();
+    // rewrap if width changed; text nodes, etc. are updated by doUpdate() from contents layout
+    if(isMultiline() && viewRect.width() != prevw)
+      rowsDirty = layoutRows() || rowsDirty;
     Point origin = doc->bounds().origin();
     window()->gui()->layoutWidget(contents, Rect::ltwh(origin.x, origin.y, 0, 0));
     docext->setLayoutTransform(Transform2D().translate(dest.origin() - origin) * docext->layoutTransform());
+    inLayout = false;
+    if(isMultiline() && maxRows >= 0 && visibleRows() != appliedRows)
+      requestRelayout();  // number of rows changed due to rewrap
     return true;
   };
 
-  contents->onApplyLayout = [this, doc, contents](const Rect& src, const Rect& dest){
-    real w = doc->bounds().width() - 6;  //dest.width() - 6;
-    real pos = cursor->node->getTransform().xoffset();
-    real cw = cursor->node->bounds().width();
-    // scrollX is actually (x offset + w) to behave nicely w/ changes in w, e.g., for auto adj layout
-    if(selStart != selEnd) {}
-    else if(pos > scrollX)
-      scrollX = pos + cw;
-    else if(pos < scrollX - w)
-      scrollX = pos + w;
-    scrollX = std::max(w, std::min(scrollX, maxScrollX + cw));
-    scrollXOffset = w;
-    contents->setLayoutTransform(Transform2D::translating(w - scrollX, 0) * contents->layoutTransform());
+  contents->onApplyLayout = [this](const Rect& src, const Rect& dest){
+    bool wasInLayout = inLayout;
+    inLayout = true;
+    doUpdate();  // updates scroll (sets layout transform of contents)
+    inLayout = wasInLayout;
+    return true;
+  };
 
-    // update glyph positions (in case, e.g., font-size changed)
-    textChanged = LAYOUT_TEXT_CHANGE;
-    doUpdate();
-
+  // text body is positioned so that origin of text coords (anchorRect) is at dest (i.e., after margins)
+  textBody = new Widget(containerNode()->selectFirst(".textedit-body"));
+  textBody->onPrepareLayout = [this](){
+    real w = 0;
+    for(int r = 0; r < int(rows.size()); ++r)
+      w = std::max(w, rowCaretX(r, rowTextEnd(r)));
+    return Rect::wh(w + cursorWidth, std::max(real(1), rows.size()*lineHeight));
+  };
+  textBody->onApplyLayout = [this](const Rect& src, const Rect& dest){
+    // margins of textBody are padY, padX; single-line text is centered vertically
+    real dy = textOffset().y - padY;
+    Rect anchor = anchorRect->bounds();
+    // contents is only reset to unscrolled position (identity layout transform) for full layout of container
+    //  (see docext->onPrepareLayout); dest is always for unscrolled position
+    const Transform2D& ctf = contents->layoutTransform();
+    Point scrolled(ctf.xoffset(), ctf.yoffset());
+    if(anchor.isValid())
+      textBody->setLayoutTransform(Transform2D::translating(
+          dest.origin() + Point(0, dy) - (anchor.origin() - scrolled)) * textBody->layoutTransform());
     return true;
   };
 
@@ -149,11 +203,9 @@ TextEdit::TextEdit(SvgNode* n) : TextBox(n)
       hasSel = selStart != selEnd;
     }
     else if(event->type == SDL_FINGERMOTION && gui->pressedWidget == cursorHandle) {
-      Point p = Point(event->tfinger.x, event->tfinger.y) - textNode->bounds().origin();
-      if(hasSel)  //selStart != selEnd || selStartHandle->isVisible())
-        stb_textedit_drag(this, &stbState, p.x, p.y);  //stbState.select_start = selStart;
-      else
-        stb_textedit_click(this, &stbState, p.x, p.y);
+      // handle is below the text
+      Point p = Point(event->tfinger.x, event->tfinger.y - handleOffsetY());
+      clickAt(p, hasSel);  //selStart != selEnd || selStartHandle->isVisible())
       doUpdate();
     }
     else if(event->type == SDL_FINGERUP || event->type == SvgGui::OUTSIDE_PRESSED) {
@@ -169,9 +221,10 @@ TextEdit::TextEdit(SvgNode* n) : TextBox(n)
     if(event->type == SDL_FINGERDOWN && event->tfinger.fingerId == SDL_BUTTON_LMASK)
       gui->setPressed(selStartHandle);
     else if(event->type == SDL_FINGERMOTION && gui->pressedWidget == selStartHandle) {
-      Point p = Point(event->tfinger.x, event->tfinger.y) - textNode->bounds().origin();
-      stb_textedit_click(this, &stbState, p.x, p.y);
+      Point p = Point(event->tfinger.x, event->tfinger.y - handleOffsetY());
+      clickAt(p, false);
       stbState.select_end = stbState.cursor = selEnd;
+      ensureVisibleIdx = stbState.select_start;
       doUpdate();
     }
     else if(event->type == SDL_FINGERUP || event->type == SvgGui::OUTSIDE_PRESSED) {
@@ -208,55 +261,101 @@ std::string TextEdit::text() const
   return utf32_to_utf8(currText);
 }
 
-static std::string cleanText(std::string s)
+// single-line: tabs and newlines -> spaces; multi-line: \r\n and \r -> \n, tabs -> spaces
+static std::u32string cleanText(const char* s, bool multiline)
 {
-  size_t pos = 0;
-  while((pos = s.find_first_of("\t\r\n", pos)) != std::string::npos)
-    s[pos++] = ' ';
-  return s;
+  std::u32string s32 = utf8_to_utf32(s);
+  std::u32string res;
+  res.reserve(s32.size());
+  for(size_t ii = 0; ii < s32.size(); ++ii) {
+    char32_t c = s32[ii];
+    if(c == '\t')
+      res.push_back(' ');
+    else if(c == '\r' || c == '\n') {
+      if(!multiline)
+        res.push_back(' ');
+      else if(c == '\n' || ii + 1 >= s32.size() || s32[ii+1] != '\n')  // \r\n -> \n
+        res.push_back('\n');
+    }
+    else
+      res.push_back(c);
+  }
+  return res;
 }
 
 void TextEdit::setText(const char* s)
 {
   stbState.select_end = currText.size();
   stbState.select_start = 0;
-  std::u32string text32 = utf8_to_utf32(cleanText(s).c_str());
+  std::u32string text32 = cleanText(s, isMultiline());
   stb_textedit_paste(this, &stbState, text32.data(), text32.size());
   // move cursor to beginning so beginning of string is visible
-  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_LINESTART);
+  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_TEXTSTART);
   textChanged = SET_TEXT_CHANGE;
   doUpdate();
 }
 
 void TextEdit::setCursorPos(int pos)
 {
-  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_LINESTART);
-  while(pos-- > 0)
-    stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_RIGHT);
+  pos = std::max(0, std::min(pos, int(currText.size())));
+  stbState.cursor = stbState.select_start = stbState.select_end = pos;
+  stbState.has_preferred_x = 0;
   doUpdate();
 }
 
 void TextEdit::selectAll()
 {
-  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_LINESTART);
-  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_LINEEND | STB_TEXTEDIT_K_SHIFT);
+  stbState.select_start = 0;
+  stbState.cursor = stbState.select_end = currText.size();
+  stbState.has_preferred_x = 0;
+  noScrollToCursor = true;  // don't scroll to end of text
   doUpdate();
 }
 
-void TextEdit::doPaste()
+void TextEdit::setMultiline(int _minRows, int _maxRows)
+{
+  if(isPassword()) return;  // not supported
+  minRows = std::max(1, _minRows);
+  maxRows = _maxRows > 0 ? std::max(minRows, _maxRows) : std::min(0, _maxRows);
+  maxLength = std::max(maxLength, defaultMultilineMaxLength);
+  stb_textedit_initialize_state(&stbState, false);
+  // container height is set by onPrepareLayout (from number of rows) unless filling available height
+  if(maxRows < 0)
+    node->setAttribute("box-anchor", "fill");
+  selectFirst(".textbox-container")->node->setAttribute("box-anchor", maxRows < 0 ? "fill" : "hfill top");
+  textChanged = SET_TEXT_CHANGE;
+  doUpdate();
+}
+
+void TextEdit::undo()
+{
+  if(isReadOnly()) return;
+  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_UNDO);
+  doUpdate();
+}
+
+void TextEdit::redo()
+{
+  if(isReadOnly()) return;
+  stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_REDO);
+  doUpdate();
+}
+
+void TextEdit::paste()
 {
   if(isReadOnly()) return;
   char* cb = SDL_GetClipboardText();
   if(cb) {
-    std::u32string text32 = utf8_to_utf32(cleanText(cb).c_str());
+    std::u32string text32 = cleanText(cb, isMultiline());
     int n = maxLength - int(currText.size()) + std::abs(stbState.select_end - stbState.select_start);
     if(n > 0 && text32.size() > 0)
       stb_textedit_paste(this, &stbState, text32.data(), std::min(n, int(text32.size())));
     SDL_free(cb);
   }
+  doUpdate();
 }
 
-bool TextEdit::doCopy(bool copyall)
+bool TextEdit::copy(bool all)
 {
   if(stbState.select_start != stbState.select_end) {
     int selmin = std::min(stbState.select_start, stbState.select_end);
@@ -264,28 +363,29 @@ bool TextEdit::doCopy(bool copyall)
     SDL_SetClipboardText(utf32_to_utf8(currText.substr(selmin, selmax - selmin)).c_str());
     return true;
   }
-  // copyall = copy all text if no selection - used for context menu
-  if(copyall)
+  // all = copy all text if no selection - used for context menu
+  if(all)
     SDL_SetClipboardText(utf32_to_utf8(currText).c_str());
   return false;
 }
 
-void TextEdit::doCut(bool cutall)
+void TextEdit::cut(bool all)
 {
   if(isReadOnly())
-    doCopy(cutall);
-  else if(doCopy(cutall))
+    copy(all);
+  else if(copy(all))
     stb_textedit_cut(this, &stbState);
-  else if(cutall) {
+  else if(all) {
     stbState.select_end = currText.size();
     stbState.select_start = 0;
     stb_textedit_cut(this, &stbState);
   }
+  doUpdate();
 }
 
 void TextEdit::showMenu(SvgGui* gui)
 {
-  Rect b = selStart != selEnd ? selectionBGRect->bounds().rectIntersect(node->bounds()) : Rect();
+  Rect b = selStart != selEnd ? selectionBG->bounds().rectIntersect(node->bounds()) : Rect();
   if(!b.isValid()) b = cursor->node->bounds();
   ctxSelAll->setVisible(selStart == selEnd);
   ctxCut->setVisible(!isReadOnly() && selStart != selEnd);
@@ -303,7 +403,80 @@ void TextEdit::showMenu(SvgGui* gui)
   }
 }
 
-// note we adjust/expect coordinates for stb_textedit to be relative to textNode origin!
+// move cursor to start or end of row (multi-line Home/End)
+void TextEdit::moveToRowEdge(bool end, bool shift)
+{
+  int r = rowOf(stbState.cursor);
+  int target = end ? rowTextEnd(r) : rows[r].start;
+  // end of row ending w/ soft line break is start of next row, so stop before break (i.e. before space)
+  if(end && target == rows[r].end && r + 1 < int(rows.size()) && target > rows[r].start)
+    --target;
+  if(shift && stbState.select_start == stbState.select_end)
+    stbState.select_start = stbState.cursor;
+  stbState.cursor = stbState.select_end = target;
+  if(!shift)
+    stbState.select_start = target;
+  stbState.has_preferred_x = 0;
+}
+
+// move cursor up (dr < 0) or down by dr rows, keeping x position (multi-line Up/Down/PageUp/PageDown)
+void TextEdit::moveRows(int dr, bool shift)
+{
+  int c = stbState.cursor;
+  bool hadSel = stbState.select_start != stbState.select_end;
+  if(!shift && hadSel)
+    c = dr < 0 ? std::min(stbState.select_start, stbState.select_end) : std::max(stbState.select_start, stbState.select_end);
+  int r = rowOf(c);
+  real goalx = stbState.has_preferred_x && (shift || !hadSel) ? stbState.preferred_x : caretPos(c).x;
+  int r2 = std::max(0, std::min(r + dr, int(rows.size()) - 1));
+  int target = c;
+  if(r2 != r) {
+    // find position in row r2 closest to goalx; for soft wrapped row, can't be at end (= start of next row)
+    int last = rowTextEnd(r2);
+    if(last == rows[r2].end && r2 + 1 < int(rows.size()) && last > rows[r2].start)
+      --last;
+    target = rows[r2].start;
+    real bestdx = std::abs(rowCaretX(r2, target) - goalx);
+    for(int ii = target + 1; ii <= last; ++ii) {
+      real dx = std::abs(rowCaretX(r2, ii) - goalx);
+      if(dx >= bestdx) break;  // x increases monotonically w/ ii
+      bestdx = dx;
+      target = ii;
+    }
+  }
+  if(shift && !hadSel)
+    stbState.select_start = stbState.cursor;
+  stbState.cursor = stbState.select_end = target;
+  if(!shift)
+    stbState.select_start = target;
+  stbState.preferred_x = goalx;
+  stbState.has_preferred_x = 1;
+}
+
+// stb_textedit click or drag at point p (global coords)
+void TextEdit::clickAt(Point p, bool drag)
+{
+  Point t = p - textOrigin();
+  if(!drag && isMultiline())
+    t.y = std::max(real(0), t.y);  // stb_textedit puts cursor at start of text if click is above first row
+  if(drag)
+    stb_textedit_drag(this, &stbState, t.x, t.y);
+  else
+    stb_textedit_click(this, &stbState, t.x, t.y);
+  // for click past end of row w/ soft line break, stb_textedit returns end of row, which is start of next row,
+  //  so use position before break instead (i.e. before space)
+  if(isMultiline() && rows.size() > 1 && lineHeight > 0) {
+    int r = std::max(0, std::min(int(std::floor(t.y/lineHeight)), int(rows.size()) - 1));
+    int c = stbState.cursor;
+    if(r + 1 < int(rows.size()) && c == rows[r].end && c > rows[r].start && currText[c-1] != '\n') {
+      stbState.cursor = stbState.select_end = c - 1;
+      if(!drag)
+        stbState.select_start = c - 1;
+    }
+  }
+}
+
+// note we adjust/expect coordinates for stb_textedit to be relative to text origin (see textOrigin())!
 bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
 {
   if(event->type == SvgGui::TIMER) {
@@ -312,12 +485,21 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
       cursor->node->setAttr("opacity", cursor->node->getFloatAttr("opacity", 1.0) ? 0.0 : 1.0);
     return true;
   }
+  if(event->type == SDL_MOUSEWHEEL) {
+    // multi-line only; wheel.x,y are in 1/120 notch units (see SvgGui); scroll 3 rows per notch (y > 0 to
+    //  scroll up); if already at scroll limit, pass on so parent can scroll
+    if(!isMultiline()) return false;
+    Point prev = scroll;
+    scroll += Point(event->wheel.x, -event->wheel.y)*(3*lineHeight/120);
+    doUpdate();  // clamps scroll and applies
+    return scroll != prev;
+  }
   // all other events (except text input of course) will hide last char for password field
   showLastChar = false;
   if(event->type == SDL_FINGERDOWN && event->tfinger.fingerId == SDL_BUTTON_LMASK) {
-    Point p = Point(event->tfinger.x, event->tfinger.y) - textNode->bounds().origin();
+    Point p = Point(event->tfinger.x, event->tfinger.y);
     // finger down on selection allows dragging to scroll (otherwise selection cleared and dragging moves cursor)
-    stb_textedit_click(this, &stbState, p.x, p.y);
+    clickAt(p, false);
     if(event->tfinger.touchId == SDL_TOUCH_MOUSEID) {}
     else if((stbState.cursor >= selStart && stbState.cursor < selEnd)  //selStart != selEnd is implied
         || (stbState.cursor <= selStart && stbState.cursor > selEnd)) {
@@ -343,23 +525,22 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
     showMenu(gui);
   }
   else if(event->type == SDL_FINGERMOTION && event->tfinger.fingerId == SDL_BUTTON_LMASK) {
-    Point p = Point(event->tfinger.x, event->tfinger.y) - textNode->bounds().origin();
+    Point p = Point(event->tfinger.x, event->tfinger.y);
     if(event->tfinger.touchId == SDL_TOUCH_MOUSEID)
-      stb_textedit_drag(this, &stbState, p.x, p.y);
+      clickAt(p, true);
     else if(selStart != selEnd) {
-      scrollX -= event->tfinger.x - prevPos.x;
-      node->invalidate(true);
+      // drag to scroll
+      scroll -= Point(p.x - prevPos.x, isMultiline() ? p.y - prevPos.y : 0);
+      updateScroll();
     }
     else
-      stb_textedit_click(this, &stbState, p.x, p.y);
-    prevPos = Point(event->tfinger.x, event->tfinger.y);
+      clickAt(p, false);
+    prevPos = p;
   }
   else if(event->type == SDL_FINGERUP) {
     if(selStart != selEnd) {
-      if(gui->fingerClicks == 1) {
-        Point p = prevPos - textNode->bounds().origin();
-        stb_textedit_click(this, &stbState, p.x, p.y);
-      }
+      if(gui->fingerClicks == 1)
+        clickAt(prevPos, false);
       else
         showMenu(gui);
     }
@@ -367,30 +548,42 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
   else if(event->type == SDL_KEYDOWN) {
     SDL_Keycode key = event->key.keysym.sym;
     Uint16 mods = event->key.keysym.mod;
-    if(clearFocusOnDone && (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_AC_BACK)) {
+    bool ctrl = mods & KMOD_CTRL, shift = mods & KMOD_SHIFT;
+    // Return inserts newline in multi-line edit; Ctrl+Return is passed on, as Return is for single-line
+    bool isDone = key == SDLK_ESCAPE || key == SDLK_AC_BACK || (key == SDLK_RETURN && (!isMultiline() || ctrl));
+    if(clearFocusOnDone && isDone) {
       Widget* fw = window()->focusedWidget;
       gui->setFocused(fw ? fw->parent() : window());
     }
     // we should probably modify stb_textedit_key to return false if key ignored
-    if(key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_TAB || key == SDLK_PRINTSCREEN || key == SDLK_AC_BACK)
+    if(isDone || key == SDLK_TAB || key == SDLK_PRINTSCREEN)
       return false;
-    if(isReadOnly() && (key == SDLK_DELETE || key == SDLK_BACKSPACE))
+    if(isReadOnly() && (key == SDLK_DELETE || key == SDLK_BACKSPACE || key == SDLK_RETURN))
       return true;
-    if(mods & KMOD_CTRL && key == SDLK_v)
-      doPaste();
-    else if(mods & KMOD_CTRL && key == SDLK_c)
-      doCopy(false);
-    else if(mods & KMOD_CTRL && key == SDLK_x)
-      doCut(false);
-    else if(mods & KMOD_CTRL && key == SDLK_a) {
-      // select all
-      stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_TEXTSTART);
-      stb_textedit_key(this, &stbState, STB_TEXTEDIT_K_TEXTEND | STB_TEXTEDIT_K_SHIFT);
+    if(ctrl && key == SDLK_v)
+      paste();
+    else if(ctrl && key == SDLK_c)
+      copy();
+    else if(ctrl && key == SDLK_x)
+      cut();
+    else if(ctrl && key == SDLK_a)
+      selectAll();
+    else if(key == SDLK_RETURN) {
+      // multi-line only (see isDone)
+      int n = maxLength - int(currText.size()) + std::abs(stbState.select_end - stbState.select_start);
+      if(n > 0)
+        stb_textedit_key(this, &stbState, '\n');
     }
+    else if(isMultiline() && !ctrl && (key == SDLK_HOME || key == SDLK_END))
+      moveToRowEdge(key == SDLK_END, shift);
+    else if(isMultiline() && !ctrl && (key == SDLK_UP || key == SDLK_DOWN))
+      moveRows(key == SDLK_UP ? -1 : 1, shift);
+    else if(isMultiline() && !ctrl && (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN))
+      moveRows(key == SDLK_PAGEUP ? -visibleRows() : visibleRows(), shift);
     else {
-      if(mods & KMOD_CTRL)
+      if(ctrl)
         key |= STB_TEXTEDIT_K_CONTROL;
-      if(mods & KMOD_SHIFT)
+      if(shift)
         key |= STB_TEXTEDIT_K_SHIFT;
 
       stb_textedit_key(this, &stbState, key | KEYDOWN_BIT);
@@ -401,7 +594,7 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
     // on Linux (but not Windows), SDL seems to erroneously send text input with Ctrl or Alt pressed for some
     //  keys - e.g. Ctrl+- but not Ctrl+x
     // SDL provides UTF-8 - convert to UTF-32
-    std::u32string text32 = utf8_to_utf32(event->text.text);
+    std::u32string text32 = cleanText(event->text.text, isMultiline());
     int n = maxLength - int(currText.size()) + std::abs(stbState.select_end - stbState.select_start);
     text32.resize(std::min(int(text32.size()), std::max(n, 0)));
     for(char32_t c : text32)
@@ -410,7 +603,7 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
   }
   else if(event->type == SvgGui::IME_TEXT_UPDATE) {
     // for mobile (i.e. soft keyboard), easier to just send entire contents when changed
-    std::u32string text32 = utf8_to_utf32((const char*)event->user.data1);
+    std::u32string text32 = cleanText((const char*)event->user.data1, isMultiline());
     if(text32 != currText) {
       // use stb_textedit API so undo information is saved
       size_t ii = 0;
@@ -480,6 +673,218 @@ bool TextEdit::sdlEventFn(SvgGui* gui, SDL_Event* event)
   return true;
 }
 
+std::u32string TextEdit::displayText() const
+{
+  if(!isPassword() || currText.empty())
+    return currText;
+  char32_t passchar32 = utf8_to_utf32(passChar).front();
+  std::u32string passText(currText.size() - 1, passchar32);
+  passText.push_back(editMode == PASSWORD_SHOWLAST && showLastChar ? currText.back() : passchar32);
+  return passText;
+}
+
+// font metrics and glyph positions of display text (w/ hard line breaks only)
+void TextEdit::measureText()
+{
+  SvgPainter* boundsCalc = SvgDocument::sharedBoundsCalc;
+  real a = 0, h = 0;
+  boundsCalc->textMetrics(textNode, &a, NULL, &h, &fontSampleW);
+  if(a != ascent || h != lineHeight) {
+    ascent = a;
+    lineHeight = h > 0 ? h : 20;
+    padY = std::max(real(2), (baseHeight - lineHeight)/2);
+    textBody->setMargins(padY, padX);
+    static_cast<SvgRect*>(cursor->node)->setRect(Rect::ltwh(-1, 0, 1.5, lineHeight));
+    emptyTextNode->setTransform(Transform2D::translating(0, ascent));
+  }
+  textNode->clearText();
+  textNode->addText(utf32_to_utf8(displayText()).c_str());
+  glyphPos = boundsCalc->glyphPositions(textNode);
+  // would it be better to just use the actual glyph "positions" instead of glyph bboxes (would need to
+  //  change Painter::glyphPositions)?
+  if(glyphPos.size() != currText.size())
+    ASSERT(0 && "Number of glyphs does not equal number of characters - bad unicode?");
+}
+
+// split text into rows at newlines and, if wrapw > 0, wrap rows wider than wrapw (at spaces if possible)
+std::vector<TextEdit::Row> TextEdit::wrapRows(const std::u32string& text,
+    const std::vector<GlyphPosition>& gpos, real wrapw)
+{
+  std::vector<Row> res;
+  int n = int(text.size());
+  bool canwrap = wrapw > 0 && int(gpos.size()) == n;
+  int linestart = 0;
+  for(;;) {
+    int lineend = linestart;
+    while(lineend < n && text[lineend] != '\n') ++lineend;
+    int rowstart = linestart, brk = -1;
+    real x0 = 0;
+    if(canwrap) {
+      for(int ii = linestart; ii < lineend; ++ii) {
+        char32_t c = text[ii];
+        if(c == ' ' || c == '\t')
+          brk = ii + 1;  // break after space
+        else if(ii > rowstart && gpos[ii].right - x0 > wrapw) {
+          int b = brk > rowstart ? brk : ii;
+          res.push_back(Row{rowstart, b, x0});
+          rowstart = b;
+          x0 = gpos[b].x;
+          brk = -1;
+        }
+      }
+    }
+    res.push_back(Row{rowstart, lineend < n ? lineend + 1 : lineend, x0});
+    if(lineend >= n) break;
+    linestart = lineend + 1;
+  }
+  return res;
+}
+
+// split text into rows; returns true if rows changed
+bool TextEdit::layoutRows()
+{
+  real wrapw = isMultiline() && viewRect.isValid() ? std::max(real(10), viewRect.width() - 2*padX - cursorWidth) : 0;
+  std::vector<Row> newrows = wrapRows(currText, glyphPos, wrapw);
+  if(newrows == rows) return false;
+  rows.swap(newrows);
+  return true;
+}
+
+// text and selection tspans for each row
+void TextEdit::buildTextNodes()
+{
+  std::u32string disp = displayText();
+  textNode->clearText();
+  emptyTextNode->setDisplayMode(disp.empty() ? SvgNode::BlockMode : SvgNode::NoneMode);
+  if(glyphPos.size() != disp.size()) {
+    textNode->addText(utf32_to_utf8(disp).c_str());
+    return;
+  }
+  int selmin = std::min(selStart, selEnd), selmax = std::max(selStart, selEnd);
+  for(int r = 0; r < int(rows.size()); ++r) {
+    int start = rows[r].start, end = rowTextEnd(r);
+    int splits[4] = {start, std::max(start, std::min(selmin, end)), std::max(start, std::min(selmax, end)), end};
+    for(int ii = 0; ii < 3; ++ii) {
+      int a = splits[ii], b = splits[ii+1];
+      if(b <= a) continue;
+      bool sel = ii == 1;
+      SvgTspan* tspan = new SvgTspan(sel);
+      if(sel)
+        tspan->addClass("text-selection");
+      tspan->m_x.push_back(glyphPos[a].x - rows[r].x0);
+      tspan->m_y.push_back(r*lineHeight + ascent);
+      tspan->addText(utf32_to_utf8(disp.substr(a, b - a)).c_str());
+      textNode->addTspan(tspan);
+    }
+  }
+}
+
+// row containing char idx; idx at end of row w/ soft break is in next row (where caret is shown)
+int TextEdit::rowOf(int idx) const
+{
+  auto it = std::upper_bound(rows.begin(), rows.end(), idx, [](int i, const Row& row){ return i < row.start; });
+  return std::max(0, int(it - rows.begin()) - 1);
+}
+
+// end of row r, excluding trailing newline
+int TextEdit::rowTextEnd(int r) const
+{
+  int end = rows[r].end;
+  return end > rows[r].start && currText[end-1] == '\n' ? end - 1 : end;
+}
+
+// x position of caret before char idx in row r (idx in [rows[r].start, rowTextEnd(r)])
+real TextEdit::rowCaretX(int r, int idx) const
+{
+  if(glyphPos.size() != currText.size()) return 0;
+  const Row& row = rows[r];
+  real pos0 = idx > row.start ? glyphPos[idx - 1].right - row.x0 : 0;
+  real pos1 = idx < rowTextEnd(r) ? std::max(real(0), glyphPos[idx].left - row.x0) : pos0;
+  return (pos0 + pos1)/2;
+}
+
+// caret position (top left) before char idx in text coords
+Point TextEdit::caretPos(int idx) const
+{
+  int r = rowOf(idx);
+  return Point(rowCaretX(r, std::min(idx, rowTextEnd(r))), r*lineHeight);
+}
+
+Point TextEdit::textOrigin() const
+{
+  return anchorRect->bounds().origin();
+}
+
+Rect TextEdit::caretRect(int idx) const
+{
+  idx = std::max(0, std::min(idx, int(currText.size())));
+  Point p = textOrigin() + caretPos(idx);
+  return Rect::ltwh(p.x, p.y, 1, lineHeight);
+}
+
+// position of text origin in container when not scrolled
+Point TextEdit::textOffset() const
+{
+  // single-line text is centered vertically
+  real dy = isMultiline() ? 0 : std::max(real(0), (viewRect.height() - lineHeight)/2 - padY);
+  return Point(padX, padY + dy);
+}
+
+int TextEdit::visibleRows() const
+{
+  if(!isMultiline()) return 1;
+  if(maxRows < 0)
+    return viewRect.isValid() && lineHeight > 0 ? std::max(1, int((viewRect.height() - 2*padY)/lineHeight)) : minRows;
+  int n = std::max(minRows, int(rows.size()));
+  return maxRows > 0 ? std::min(n, maxRows) : n;
+}
+
+// clamp scroll offset, scroll ensureVisibleIdx into view, and apply to contents
+void TextEdit::updateScroll()
+{
+  if(!viewRect.isValid() || lineHeight <= 0) return;
+  real vieww = viewRect.width() - 2*padX;
+  real viewh = isMultiline() ? viewRect.height() - 2*padY : lineHeight;
+  real textw = 0;
+  for(int r = 0; r < int(rows.size()); ++r)
+    textw = std::max(textw, rowCaretX(r, rowTextEnd(r)));
+  if(ensureVisibleIdx >= 0 && ensureVisibleIdx <= int(currText.size())) {
+    Point p = caretPos(ensureVisibleIdx);
+    if(p.x + cursorWidth > scroll.x + vieww)
+      scroll.x = p.x + cursorWidth - vieww;
+    if(p.x < scroll.x)
+      scroll.x = p.x;
+    if(p.y + lineHeight > scroll.y + viewh)
+      scroll.y = p.y + lineHeight - viewh;
+    if(p.y < scroll.y)
+      scroll.y = p.y;
+  }
+  ensureVisibleIdx = -1;
+  scroll.x = std::max(real(0), std::min(scroll.x, textw + cursorWidth - vieww));
+  scroll.y = isMultiline() ? std::max(real(0), std::min(scroll.y, rows.size()*lineHeight - viewh)) : 0;
+  contents->setLayoutTransform(Transform2D::translating(-scroll.x, -scroll.y));
+}
+
+// layout of window (or isolated ancestor) is needed, e.g. because height has changed; layout is limited to
+//  contents of TextEdit otherwise
+void TextEdit::requestRelayout()
+{
+  Window* win = window();
+  SvgGui* gui = win ? win->gui() : NULL;
+  if(!gui) return;
+  // changes made during layout are lost (dirty flags are cleared after drawing), so do it later
+  if(inLayout) {
+    if(!relayoutTimer)
+      relayoutTimer = gui->setTimer(1, this, [this](){ relayoutTimer = NULL; requestRelayout(); return 0; });
+  }
+  else {
+    layoutVarsValid = false;
+    node->setDirty(SvgNode::CHILD_DIRTY);
+  }
+}
+
+// handles are shown below caret; offset from finger position on handle to middle of caret
+
 // a single action, e.g. paste over selection, may trigger multiple delete/insert calls; furthermore,
 //  cursor and select_start/_end are not updated until after delete/insert call - so we defer all updates
 //  to end of event handler
@@ -487,8 +892,6 @@ void TextEdit::doUpdate()
 {
   Window* win = window();
   SvgGui* gui = win ? win->gui() : NULL;
-  int selmin = std::min(stbState.select_start, stbState.select_end);
-  int selmax = std::max(stbState.select_start, stbState.select_end);
   bool selChanged = selStart != stbState.select_start || selEnd != stbState.select_end;
   bool hasOrHadSel = selStart != selEnd || stbState.select_start != stbState.select_end;
   // keep select_start/_end valid even when no selection present (stb_textedit does not always do so)
@@ -496,114 +899,82 @@ void TextEdit::doUpdate()
     stbState.select_start = stbState.cursor;
     stbState.select_end = stbState.cursor;
   }
-  if(textChanged > LAYOUT_TEXT_CHANGE || (selChanged && hasOrHadSel)) {
-    textNode->clearText();
-    // handle password edit mode
-    std::u32string passText;
-    if((editMode == PASSWORD || editMode == PASSWORD_SHOWLAST) && currText.size() > 0) {
-      char32_t passchar32 = utf8_to_utf32(passChar).front();
-      passText = std::u32string(currText.size() - 1, passchar32);
-      passText.push_back(editMode == PASSWORD_SHOWLAST && showLastChar ? currText.back() : passchar32);
-    }
-    const std::u32string& displayText = passText.empty() ? currText : passText;
-
-    if(stbState.select_start != stbState.select_end) {
-      SvgTspan* tspan;
-      // before selection
-      if(selmin > 0) {
-        tspan = new SvgTspan(false);
-        tspan->addText(utf32_to_utf8(displayText.substr(0, selmin)).c_str());
-        textNode->addTspan(tspan);
-      }
-      // selection
-      tspan = new SvgTspan(true);
-      if(selmin > 0)
-        tspan->m_x.push_back(glyphPos.at(selmin).x);
-      tspan->addClass("text-selection");
-      tspan->addText(utf32_to_utf8(displayText.substr(selmin, selmax - selmin)).c_str());
-      textNode->addTspan(tspan);
-      // after selection
-      if(selmax < int(displayText.size())) {
-        tspan = new SvgTspan(false);
-        tspan->m_x.push_back(glyphPos.at(selmax).x);
-        tspan->addText(utf32_to_utf8(displayText.substr(selmax)).c_str());
-        textNode->addTspan(tspan);
-      }
-    }
-    else if(!displayText.empty())
-      textNode->addText(utf32_to_utf8(displayText).c_str());
-
-    emptyTextNode->setDisplayMode(displayText.empty() ? SvgNode::BlockMode : SvgNode::NoneMode);
-  }
   selStart = stbState.select_start;
   selEnd = stbState.select_end;
+  bool cursorMoved = stbState.cursor != cursorPos && textChanged != SET_TEXT_CHANGE;
 
-  real width = scrollXOffset;  //node->bounds().width();
-  if(textChanged)
-    glyphPos = SvgDocument::sharedBoundsCalc->glyphPositions(textNode);
-
-  if(textChanged || selChanged) {
-    if(selStart != selEnd) {
-      real startpos = selmin > 0 ? glyphPos.at(selmin - 1).right : 0;
-      real endpos = glyphPos.at(selmax - 1).right;
-      selectionBGRect->setRect(Rect::ltrb(startpos, 0, endpos, 20));
-    }
-    else
-      selectionBGRect->setRect(Rect::wh(0, 20));
+  bool rowsChanged = rowsDirty;
+  rowsDirty = false;
+  if(textChanged) {
+    measureText();
+    rowsChanged = layoutRows() || rowsChanged;
   }
-  // would it be better to just use the actual glyph "positions" instead of glyph bboxes (would need to
-  //  change Painter::glyphPositions)?
-  if(glyphPos.size() != currText.size())
-    ASSERT(0 && "Number of glyphs does not equal number of characters - bad unicode?");
-  else {
-    maxScrollX = glyphPos.empty() ? 0 : glyphPos.back().right;
+  if(textChanged || rowsChanged || (selChanged && hasOrHadSel))
+    buildTextNodes();
+
+  if(textChanged || rowsChanged || selChanged) {
+    Path2D path;
+    if(selStart != selEnd) {
+      int selmin = std::min(selStart, selEnd), selmax = std::max(selStart, selEnd);
+      int r0 = rowOf(selmin), r1 = rowOf(selmax);
+      for(int r = r0; r <= r1; ++r) {
+        real x0 = r == r0 ? caretPos(selmin).x : 0;
+        real x1 = r == r1 ? caretPos(selmax).x : rowCaretX(r, rowTextEnd(r));
+        // show selected newline
+        if(r != r1 && rows[r].end > rowTextEnd(r))
+          x1 += lineHeight/4;
+        if(x1 > x0)
+          path.addRect(Rect::ltrb(x0, r*lineHeight, x1, (r+1)*lineHeight));
+      }
+    }
+    *selectionBG->path() = path;
+    selectionBG->invalidate(false);
+  }
+
+  // multi-line: height depends on number of rows
+  if(isMultiline() && maxRows >= 0 && visibleRows() != appliedRows)
+    requestRelayout();
+
+  // scrolling
+  if((cursorMoved || textChanged >= SET_TEXT_CHANGE) && !noScrollToCursor)
+    ensureVisibleIdx = stbState.cursor;
+  noScrollToCursor = false;
+  updateScroll();
+
+  Point caret = caretPos(stbState.cursor);
+  cursor->node->setTransform(Transform2D().translate(caret));
+
+  // selection handles (touch input); position is relative to container
+  if(glyphPos.size() == currText.size()) {
+    real vieww = viewRect.width(), viewh = viewRect.height();
+    Point offset = textOffset() - scroll;
+    auto inView = [&](Point p){ return p.x >= 0 && p.x <= vieww && p.y >= 0 && p.y + lineHeight <= viewh + 0.5; };
+    auto placeHandle = [&](AbsPosWidget* handle, Point p){
+      handle->node->setAttribute("left", std::to_string(p.x - 8).c_str());
+      if(isMultiline())
+        handle->node->setAttribute("top", std::to_string(p.y + lineHeight + 2).c_str());
+    };
 
     // start handle
-    real spos0 = selStart > 0 ? glyphPos.at(selStart - 1).right : 0;
-    real spos1 = selStart < int(glyphPos.size()) ? std::max(0.0, glyphPos.at(selStart).left) : spos0;
-    real spos = (spos0 + spos1)/2;
-    real shpos = spos - (scrollX - scrollXOffset);
+    Point sp = caretPos(selStart) + offset;
     if(gui && gui->pressedWidget != selStartHandle) {
       bool draggingEnd = selStartHandle->isVisible() && gui->pressedWidget == cursorHandle;
-      selStartHandle->setVisible((selStart != selEnd || draggingEnd) && shpos >= 0 && shpos <= width);
+      selStartHandle->setVisible((selStart != selEnd || draggingEnd) && inView(sp));
     }
-    else if(shpos < 0) {
-      scrollX += shpos;
-      shpos = 0;
-    }
-    else if(shpos > width) {
-      scrollX += shpos - width;
-      shpos = width;
-    }
-    selStartHandle->node->setAttribute("left", std::to_string(shpos - 2).c_str());
+    placeHandle(selStartHandle, sp);
 
     // cursor/end handle
-    real pos0 = stbState.cursor > 0 ? glyphPos.at(stbState.cursor - 1).right : 0;
-    real pos1 = stbState.cursor < int(glyphPos.size()) ? std::max(0.0, glyphPos.at(stbState.cursor).left) : pos0;
-    real pos = (pos0 + pos1)/2;
-    cursor->node->setTransform(Transform2D().translate(pos, 0));
-    real hpos = pos - (scrollX - scrollXOffset);
+    Point hp = caret + offset;
     // show handle if selection present or cursor moved; hide when user starts typing
-    bool cursorMoved = stbState.cursor != cursorPos && textChanged != SET_TEXT_CHANGE;
-    if(selStart != selEnd) {
-      // cursor "autoscroll" in onApplyLayout is disabled when selection present, so do it here
-      if(gui && gui->pressedWidget != cursorHandle) {}
-      else if(hpos < 0) {
-        scrollX += hpos;
-        hpos = 0;
-      }
-      else if(hpos > width) {
-        scrollX += hpos - width;
-        hpos = width;
-      }
-      cursorHandle->setVisible(hpos >= 0 && hpos <= width);
-    }
+    if(selStart != selEnd)
+      cursorHandle->setVisible(inView(hp));
     else if(textChanged > LAYOUT_TEXT_CHANGE)
       cursorHandle->setVisible(false);
     else if(cursorMoved && stbState.cursor < int(glyphPos.size()))  //&& cursor->isVisible())
       cursorHandle->setVisible(true);
-    cursorHandle->node->setAttribute("left", std::to_string(hpos - 2).c_str());
+    placeHandle(cursorHandle, hp);
   }
+  stbState.row_count_per_page = visibleRows();
 
   // menu center aligned w/ center of visible part of selection (typical behavior on Android and iOS)
   if(gui) {
@@ -620,31 +991,36 @@ void TextEdit::doUpdate()
     }
   }
 
+  bool notifySel = onSelectionChanged && (selChanged || stbState.cursor != cursorPos);
   if(textChanged >= USER_TEXT_CHANGE && onChanged)
     onChanged(text().c_str());
   textChanged = NO_TEXT_CHANGE;
   cursorPos = stbState.cursor;
+  if(notifySel)
+    onSelectionChanged();
 }
 
 /// Static methods ///
-// for this to work for multi-row case, we'll need to use SvgTspan::textBounds()
-// ... actually, we should adjust y values of glyph positions to (0, line height) (not bounds!)
+
+// stb_textedit only calls this w/ start_i = start of a row
 void TextEdit::stbLayout(StbTexteditRow* row, TextEdit* self, int start_i)
 {
-  Rect bbox = self->textNode->bounds();
-  row->num_chars = self->currText.size() - start_i;  // MIN(currText.size() - start_i, MAX_CHARS_PER_LINE);
-  row->x0 = 0;
-  row->x1 = bbox.width();
-  row->baseline_y_delta = 1.25;  //???
+  int r = self->rowOf(start_i);
+  row->num_chars = self->rows[r].end - start_i;
+  row->x0 = self->rowCaretX(r, start_i);
+  row->x1 = self->rowCaretX(r, self->rowTextEnd(r));
+  row->baseline_y_delta = self->lineHeight;
   row->ymin = 0;
-  row->ymax = bbox.height();
+  row->ymax = self->lineHeight;
 }
 
+// width of char, as distance between caret positions before and after it
 float TextEdit::stbCharWidth(TextEdit* self, int line_start_idx, int char_idx)
 {
-  real x0 = char_idx > 0 ? self->glyphPos.at(line_start_idx+char_idx-1).right : 0;
-  real x1 = self->glyphPos.at(line_start_idx+char_idx).right;
-  return x1 - x0;
+  int r = self->rowOf(line_start_idx);
+  int idx = line_start_idx + char_idx;
+  if(idx >= self->rowTextEnd(r)) return 0;  // newline
+  return self->rowCaretX(r, idx + 1) - self->rowCaretX(r, idx);
 }
 
 int TextEdit::stbDeleteText(TextEdit* self, int pos, int num)
@@ -666,19 +1042,15 @@ SvgNode* textEditInnerNode()
   static const char* textEditInnerSVG = R"#(
     <svg class="textbox-container" box-anchor="fill">
       <g class="textbox-content" box-anchor="fill" layout="box">
-        <!-- invisible (?) rect to ensure we get mouse events past end of <text> ... now used to set height=48 too -->
-        <rect box-anchor="hfill" fill="none" width="20" height="36"/>
-        <g box-anchor="left vfill" margin="6 0 6 6">
-          <!-- invisible rect to set left edge of box so selection bg rect can move freely -->
-          <rect fill="none" width="1" height="20"/>
-          <rect class="text-selection-bg" width="0" height="20"/>
-        </g>
-        <text class="textedit-empty-text weak" box-anchor="left" margin="4 6"></text>
-        <text class="textedit-text" box-anchor="left" margin="4 6"></text>
-        <!-- set left margin of cursor equal to that of text node -->
-        <g box-anchor="left vfill" margin="6 0 6 6">
-          <!-- invisible rect to set left edge of box so text-cursor can move freely -->
-          <rect width="1" height="20" fill="none"/>
+        <!-- invisible rect to ensure we get mouse events past end of <text>; also sets height -->
+        <rect class="textedit-size-rect" box-anchor="hfill" fill="none" width="20" height="36"/>
+        <!-- selection, text, and cursor in text coords, positioned by TextEdit (not layout) -->
+        <g class="textedit-body" box-anchor="left top">
+          <!-- invisible rect marking origin of text coords -->
+          <rect class="textedit-anchor" fill="none" width="1" height="1"/>
+          <path class="text-selection-bg" d=""/>
+          <text class="textedit-empty-text weak"></text>
+          <text class="textedit-text"></text>
           <rect class="text-cursor" display="none" x="-1" y="0" width="1.5" height="20"/>
         </g>
       </g>

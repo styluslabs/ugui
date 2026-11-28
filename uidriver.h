@@ -26,7 +26,7 @@ public:
   // dump
   enum DumpFlags { DUMP_BOUNDS = 1, DUMP_HIDDEN = 2 };
   // one line per widget: type[#id] "text" [title="..."] [icon=...] [value=...] [checked] [disabled] [focused]
-  //  [hidden] [hovered] [tooltip="..."] [modal] [x,y wxh]; title: hidden title of widget w/o displayed text (e.g.
+  //  [cursor=N | sel=start,end (focused textedit; char indices)] [hidden] [hovered] [tooltip="..."] [modal] [x,y wxh]; title: hidden title of widget w/o displayed text (e.g.
   //  icon-only toolbutton); icon: id of leaf widget's icon (<use> target, e.g. "search"); generic container
   //  widgets w/o text or id are omitted (their children are shown at the same level); hovered marks the deepest listed widget under the pointer (not its ancestors)
   std::string dump(Widget* root, int flags = DUMP_BOUNDS) const;
@@ -59,6 +59,9 @@ public:
   bool type(Widget* w, const std::string& text, bool replace = true);
   bool type(const std::string& query, const std::string& text, bool replace = true)
       { return type(findOrErr(query), text, replace); }
+  // text input to focused widget of top window (no click to focus); '\n' is sent as Return key press, as by
+  //  platform layers
+  bool typeText(const std::string& text);
   // key press (SDL_KEYDOWN + SDL_KEYUP) sent to focused widget of top window
   bool key(SDL_Keycode sym, Uint16 mods = 0);
 

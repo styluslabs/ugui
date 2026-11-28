@@ -28,6 +28,9 @@ INC = . .. ../nanovgXC/src ../nanovgXC/glad
 INCSYS = ../pugixml/src ../stb
 DEFS = PUGIXML_NO_XPATH PUGIXML_NO_EXCEPTIONS NO_MINIZ NO_PAINTER_SW NO_PAINTER_SWU
 
+# fonts embedded as C arrays (see Makefile.unix)
+EMBED = ../usvg/test/Roboto-Regular.ttf example/RobotoMono-Regular.ttf
+
 GLFW ?= 0
 ifneq ($(GLFW), 0)
   SOURCES += example/glfwSDL.c

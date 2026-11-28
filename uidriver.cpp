@@ -190,7 +190,16 @@ static void dumpNode(const SvgNode* node, int depth, int flags, const Widget* ho
       line += " checked";
     if(!w->isEnabled()) line += " disabled";
     Window* win = w->window();
-    if(win && win->focusedWidget == w) line += " focused";
+    bool focused = win && win->focusedWidget == w;
+    if(focused) line += " focused";
+    // cursor and selection (char indices) of focused text edit
+    if(focused && type == "textedit") {
+      const TextEdit* te = static_cast<const TextEdit*>(w);
+      if(te->selectionStart() != te->selectionEnd())
+        line += fstring(" sel=%d,%d", te->selectionStart(), te->selectionEnd());
+      else
+        line += fstring(" cursor=%d", te->getCursorPos());
+    }
     if(hidden) line += " hidden";
     // hover goes to deepest widget under pointer, i.e. maybe a child of a leaf widget; ancestors not marked
     if(hovered && (hovered == w || (isLeafWidget(w) && hovered->isDescendantOf(const_cast<Widget*>(w)))))
@@ -462,6 +471,20 @@ bool UiDriver::parsePoint(const std::string& spec0, Point* p)
   }
   else if(resolvePoint && resolvePoint(spec, p))
     ok = true;
+  else if(spec.compare(0, 6, "caret:") == 0) {
+    // caret position before char N of focused text edit
+    Window* top = topWindow();
+    Widget* fw = top ? top->focusedWidget : NULL;
+    char* end = NULL;
+    long idx = strtol(spec.c_str() + 6, &end, 10);
+    if(fw && strcmp(fw->typeName(), "textedit") == 0 && end && !*end && idx >= 0) {
+      const TextEdit* te = static_cast<const TextEdit*>(fw);
+      if(idx <= long(te->u32string().size())) {
+        *p = te->caretRect(int(idx)).center();
+        ok = true;
+      }
+    }
+  }
   else if(Widget* w = find(spec)) {
     Rect r = w->node->bounds();
     if(r.isValid()) {
@@ -556,11 +579,22 @@ bool UiDriver::type(Widget* w, const std::string& text, bool replace)
     if(text.empty())
       key(SDLK_BACKSPACE);
   }
-  // SDL_TextInputEvent holds up to 31 bytes; split at UTF-8 character boundaries
+  return typeText(text);
+}
+
+bool UiDriver::typeText(const std::string& text)
+{
   size_t pos = 0;
   while(pos < text.size()) {
-    size_t n = std::min(text.size() - pos, size_t(31));
-    while(n > 0 && pos + n < text.size() && (text[pos + n] & 0xC0) == 0x80) --n;
+    if(text[pos] == '\n') {
+      key(SDLK_RETURN);
+      ++pos;
+      continue;
+    }
+    // SDL_TextInputEvent holds up to 31 bytes; split at UTF-8 character boundaries
+    size_t end = std::min(text.find('\n', pos), text.size());
+    size_t n = std::min(end - pos, size_t(31));
+    while(n > 0 && pos + n < end && (text[pos + n] & 0xC0) == 0x80) --n;
     SDL_Event event = {0};
     event.type = SDL_TEXTINPUT;
     event.text.timestamp = SDL_GetTicks();
@@ -706,7 +740,10 @@ static std::vector<std::string> splitArgs(const std::string& line)
   for(size_t ii = 0; ii < line.size(); ++ii) {
     char c = line[ii];
     if(quoted) {
-      if(c == '\\' && ii + 1 < line.size()) curr.push_back(line[++ii]);
+      if(c == '\\' && ii + 1 < line.size()) {
+        char e = line[++ii];
+        curr.push_back(e == 'n' ? '\n' : e == 't' ? '\t' : e);
+      }
       else if(c == '"') quoted = false;
       else curr.push_back(c);
     }
@@ -744,10 +781,11 @@ static const char* commandHelp =
     "  find <query> - dump of matching widget\n"
     "  click <query> - press and release (w/o motion, like a tap)\n"
     "  hover <query> - mouse motion to widget\n"
-    "  type <query> <text> [append] - replaces text unless append\n"
+    "  type <query> <text> [append] - replaces text unless append; \\n in quoted arg sends Return key\n"
+    "  clipboard [text] - print clipboard text, or set it\n"
     "  key <name> [ctrl] [shift] [alt] [gui] - e.g. key return; key a ctrl\n"
     "  points: x,y (top window coords, as in dump bounds), widget query (center), or app point (e.g. geo:lng,lat),\n"
-    "    w/ optional offset +dx,dy (e.g. geo:7.75,48.58+0,-10)\n"
+    "    caret:N (caret before char N of focused text edit), w/ optional offset +dx,dy (e.g. geo:7.75,48.58+0,-10)\n"
     "  point <point> - print window coords of point\n"
     "  mouse down|move|up <point> - left button; motion while down is a drag\n"
     "  tap <point> - press and release\n"
@@ -838,6 +876,17 @@ void UiDriver::runCommand(const std::string& line)
     actionDone(hover(args[1]));
   else if(cmd == "type" && (nargs == 2 || (nargs == 3 && args[3] == "append")))
     actionDone(type(args[1], args[2], nargs == 2));
+  else if(cmd == "clipboard" && nargs <= 1) {
+    if(nargs == 1) {
+      SDL_SetClipboardText(args[1].c_str());
+      reply("ok");
+    }
+    else {
+      char* cb = SDL_GetClipboardText();
+      reply("ok", std::string(cb ? cb : "") + "\n");
+      if(cb) SDL_free(cb);
+    }
+  }
   else if(cmd == "key" && nargs >= 1) {
     SDL_Keycode sym = parseKey(args[1]);
     Uint16 mods = 0;

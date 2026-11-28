@@ -53,7 +53,9 @@
 // SVG and CSS for GUI
 #include "ugui/theme.cpp"
 
-#include "usvg/test/Roboto-Regular.inl"
+// fonts, generated from .ttf by ulib/bin2c.c (see EMBED in Makefile)
+#include "Roboto-Regular.inl"
+#include "RobotoMono-Regular.inl"
 
 
 // String resources:
@@ -102,42 +104,81 @@ void PLATFORM_WakeEventLoop() {}
 
 void PLATFORM_setImeText(const char* text, int selStart, int selEnd) {}
 
-Window* createExampleUI()
+Window* createExampleUI(const char* filename)
 {
   Window* win = new Window(createWindowNode(R"(<svg class="window" layout="box"></svg>)"));
   // this is set so focus is not returned to toolbar edit boxes if lost
   win->isFocusable = true;
 
-  TextBox* msgbox = new TextBox(createTextNode("Hello World"));
+  // multi-line text edit filling available space (maxRows < 0) - a minimal text editor
+  TextEdit* editor = createTextEdit();
+  editor->setMultiline(3, -1);
+  editor->setEmptyText("Type here");
+  editor->setText(readFile(filename).c_str());
 
-  ComboBox* combo1 = createComboBox({"Combo 1", "Combo 2", "Combo 3"});
-  combo1->onChanged = [=](const char* s){ msgbox->setText(fstring("combo1 changed: %s", s).c_str()); };
-  SpinBox* spin1 = createTextSpinBox(10, 1, 0, 100);
-  spin1->onValueChanged = [=](real x){ msgbox->setText(fstring("spin1 value changed: %g", x).c_str()); };
+  // status bar shows cursor position, length, and whether text is modified
+  static bool modified = false;
+  TextBox* msgbox = new TextBox(createTextNode(""));
+  auto updateStatus = [=](){
+    const std::u32string& s = editor->u32string();
+    int pos = editor->getCursorPos(), line = 1, col = 1;
+    for(int ii = 0; ii < pos; ++ii) { if(s[ii] == U'\n') { ++line; col = 1; } else { ++col; } }
+    msgbox->setText(fstring("Ln %d, Col %d  |  %d chars%s", line, col, int(s.size()), modified ? "  |  modified" : "").c_str());
+  };
+  updateStatus();
+  editor->onSelectionChanged = updateStatus;
+  editor->onChanged = [=](const char*){ modified = true; updateStatus(); };
+
+  Button* saveBtn = createToolbutton(NULL, "Save", true);
+  saveBtn->onClicked = [=](){
+    if(!(std::ofstream(PLATFORM_STR(filename), std::ios_base::binary) << editor->text()))
+      return msgbox->setText(fstring("Error saving %s", filename).c_str());
+    modified = false;
+    updateStatus();
+  };
+
+  ComboBox* modeCombo = createComboBox({"Editable", "Read only"});
+  modeCombo->onChanged = [=](const char*){
+    editor->editMode = modeCombo->index() == 1 ? TextEdit::READ_ONLY : TextEdit::NORMAL;
+  };
+  // set font on text container instead of editor so TextEdit's context menu is unaffected
+  SvgNode* textStyle = editor->node->selectFirst(".textbox-content");
+  ComboBox* fontCombo = createComboBox({"Sans", "Mono"});
+  fontCombo->onChanged = [=](const char*){
+    textStyle->setAttribute("font-family", fontCombo->index() == 1 ? "mono" : "sans");
+  };
+  SpinBox* fontSpin = createTextSpinBox(15, 1, 6, 72);
+  fontSpin->onValueChanged = [=](real x){ textStyle->setAttribute("font-size", fstring("%g", x).c_str()); };
 
   Menu* menu1 = createMenu(Menu::VERT_LEFT);
   Button* item1 = createCheckBoxMenuItem("Use light theme");
   item1->onClicked = [=](){
-    item1->setChecked(!item1->checked()); msgbox->setText("Checkable item toggled");
+    item1->setChecked(!item1->checked());
     item1->checked() ? win->node->addClass("light") : win->node->removeClass("light");
   };
   menu1->addItem(item1);
-  menu1->addItem("Regular item", [=](){ msgbox->setText("Regular item selected"); });
+  menu1->addItem("Revert", [=](){ editor->setText(readFile(filename).c_str()); modified = false; updateStatus(); });
+  menu1->addItem("Select all", [=](){ editor->selectAll(); });
 
-  Menu* submenu1 = createMenu(Menu::HORZ_LEFT, false);
-  submenu1->addItem("Sub item 1", [=](){ msgbox->setText("Sub item 1 selected"); });
-  submenu1->addItem("Sub item 2", [=](){ msgbox->setText("Sub item 2 selected"); });
-  submenu1->addItem("Sub item 3", [=](){ msgbox->setText("Sub item 3 selected"); });
-  menu1->addSubmenu("Submenu", submenu1);
+  Menu* editMenu = createMenu(Menu::HORZ_LEFT, false);
+  editMenu->addItem("Undo", [=](){ editor->undo(); });
+  editMenu->addItem("Redo", [=](){ editor->redo(); });
+  editMenu->addItem("Cut", [=](){ editor->cut(); });
+  editMenu->addItem("Copy", [=](){ editor->copy(); });
+  editMenu->addItem("Paste", [=](){ editor->paste(); });
+  menu1->addSubmenu("Edit", editMenu);
 
-  Button* menubtn1 = createToolbutton(SvgGui::useFile(":/icons/ic_menu_overflow.svg"), "Menu 1");
+  Button* menubtn1 = createToolbutton(SvgGui::useFile(":/icons/ic_menu_overflow.svg"), "Menu");
   menubtn1->setMenu(menu1);
 
   Toolbar* tb1 = createToolbar();
+  tb1->addWidget(saveBtn);
   tb1->addWidget(createStretch());
-  tb1->addWidget(combo1);
+  tb1->addWidget(modeCombo);
   tb1->addSeparator();
-  tb1->addWidget(spin1);
+  tb1->addWidget(fontCombo);
+  tb1->addSeparator();
+  tb1->addWidget(fontSpin);
   tb1->addSeparator();
   tb1->addWidget(menubtn1);
 
@@ -148,9 +189,7 @@ Window* createExampleUI()
   Widget* layout1 = createColumn();
   layout1->node->setAttribute("box-anchor", "fill");
   layout1->addWidget(tb1);
-  Widget* body = createStretch();
-  body->node->setAttribute("fill", "white");
-  layout1->addWidget(body);
+  layout1->addWidget(editor);
   layout1->addWidget(tb2);
 
   win->addWidget(layout1);
@@ -217,6 +256,7 @@ int SDL_main(int argc, char* argv[])
 
   Painter::initFontStash(FONS_SUMMED);
   Painter::loadFontMem("sans", Roboto_Regular_ttf, Roboto_Regular_ttf_len);
+  Painter::loadFontMem("mono", RobotoMono_Regular_ttf, RobotoMono_Regular_ttf_len);
 
   Painter boundsPainter(Painter::PAINT_NULL);
   SvgPainter boundsCalc(&boundsPainter);
@@ -272,14 +312,14 @@ int SDL_main(int argc, char* argv[])
     PLATFORM_LOG("%s - %s - %s\n", glVendor ? glVendor : "", glRenderer ? glRenderer : "", glVersion ? glVersion : "");
   }
 
-  Window* win = createExampleUI();
+  Window* win = createExampleUI(argc > 1 ? argv[1] : "example.txt");
 #ifdef USE_GLFW
   win->sdlWindow = (SDL_Window*)glfwWin;
 #else
   win->sdlWindow = sdlWindow;
 #endif
   win->addHandler([&](SvgGui*, SDL_Event* event){
-    if(event->type == SDL_QUIT || (event->type == SDL_KEYDOWN && event->key.keysym.sym == SDLK_ESCAPE))
+    if(event->type == SDL_QUIT)
       runApplication = false;
     else if(event->type == SDL_KEYDOWN && event->key.keysym.sym == SDLK_PRINTSCREEN)
       SvgGui::debugLayout = true;
