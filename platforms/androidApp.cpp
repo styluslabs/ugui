@@ -1,9 +1,12 @@
 // Android platform layer for ugui apps (see NOSDL.md for the platform API)
 // - Java side is com.styluslabs.ugui.MainActivity (ugui/platforms/android/); app's activity subclasses it and
 //   loads the native library
-// - app's appMain() runs once per process on a separate "app thread", started when the activity is first
-//   created; all events and platform tasks are run on the app thread via taskQueue, so event handlers and
-//   nested event loops (platformProcessEvents() is reentrant) never run concurrently with app code
+// - app's appMain() runs once per process on a separate "app thread", started when the first surface is
+//   created (as w/ SDL), so platformInit() has a surface w/o waiting; all events and platform tasks are run on
+//   the app thread via taskQueue, so event handlers and nested event loops (platformProcessEvents() is
+//   reentrant) never run concurrently with app code
+// - taskQueue is only run by platformProcessEvents(), i.e., not before app's main loop: events and tasks
+//   posted before then (incl. from Java before app thread starts) run after app is set up
 // - surface and lifecycle changes from the Java UI thread are passed to the app thread; surfaceDestroyed
 //   and onPause wait for the app thread to process them (so app can stop drawing / save state)
 // - no app-specific code here: app-specific Java <-> native calls go in app's own files, using
@@ -468,9 +471,11 @@ void PLATFORM_WakeEventLoop() { taskQueue.push_back([](){}); }
 bool platformProcessEvents(bool wait)
 {
   if(wait) { taskQueue.wait(); }
-  std::function<void()> task;
-  while(taskQueue.pop_front(task))
+  for(;;) {
+    std::function<void()> task;  // declared in loop so each task's captures are released after it runs
+    if(!taskQueue.pop_front(task)) { break; }
     task();
+  }
   return true;
 }
 
@@ -696,11 +701,9 @@ static bool initEGL(PlatformConfig& cfg)
 PlatformWindow* platformInit(PlatformConfig& cfg)
 {
   noTouchHistory = cfg.flags & PlatformConfig::NO_TOUCH_HISTORY;
-  // wait for surface
-  while(!sdlWin.nativeWin) {
-    platformProcessEvents(true);
-    if(!appRunning) { return NULL; }
-  }
+  // app thread is started by first surfaceCreated w/ nativeWin set; surfaceDestroyed waits for app thread
+  //  (runOnAppThreadSync), so surface remains valid until we reach main loop
+  if(!sdlWin.nativeWin) { LOGE("platformInit(): no surface!"); return NULL; }
   if(!(cfg.flags & PlatformConfig::USE_GL) || !initEGL(cfg)) {
     if(cfg.flags & PlatformConfig::USE_GL) { LOGE("OpenGL setup failed - falling back to software rendering"); }
     cfg.flags &= ~(PlatformConfig::USE_GL | PlatformConfig::GL_VSYNC | PlatformConfig::GL_SHARED_CTX);
@@ -866,11 +869,7 @@ JNI_FN(init)(JNIEnv* env, jclass, jobject activity, jstring jextFileDir)
   const char* extdir = env->GetStringUTFChars(jextFileDir, 0);
   extStoragePath = extdir;
   env->ReleaseStringUTFChars(jextFileDir, extdir);
-  // appMain() runs once per process
-  if(!appRunning && !appThread.joinable()) {
-    appRunning = true;
-    appThread = std::thread(appThreadFn, extStoragePath + "/app");
-  }
+  // app thread is started by surfaceCreated
 }
 
 // activity is being destroyed: tell app to exit and wait for it
@@ -889,7 +888,15 @@ JNI_FN(surfaceCreated)(JNIEnv* env, jclass, jobject jsurface, jfloat dpi)
   ANativeWindow* nwin = ANativeWindow_fromSurface(env, jsurface);
   if(!nwin) { LOGE("ANativeWindow_fromSurface returned NULL!"); return; }
   if(dpi > 0) { displayDpi = dpi; }
-  taskQueue.push_back([nwin](){ attachWindow(nwin); });
+  // appMain() runs once per process; started w/ first surface, which is attached here since app thread
+  //  isn't running yet (later surfaces are attached on app thread)
+  if(!appRunning && !appThread.joinable()) {
+    attachWindow(nwin);
+    appRunning = true;
+    appThread = std::thread(appThreadFn, extStoragePath + "/app");
+  }
+  else
+    taskQueue.push_back([nwin](){ attachWindow(nwin); });
 }
 
 JNI_FN(surfaceChanged)(JNIEnv* env, jclass, jint w, jint h, jint topinset, jint botinset)

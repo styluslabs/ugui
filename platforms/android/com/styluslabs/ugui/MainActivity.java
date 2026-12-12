@@ -246,7 +246,7 @@ public class MainActivity extends Activity
   protected void onCreate(Bundle savedInstanceState)
   {
     super.onCreate(savedInstanceState);
-    // starts app thread on first call (app thread waits for surface)
+    // app thread is started when first surface is created
     MainLib.init(this, getExtFilesPath());
 
     mMainView = new MainView(getApplication());

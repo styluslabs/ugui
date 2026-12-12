@@ -5,6 +5,7 @@
 #include "ulib/fileutil.h"
 #include "ulib/stringutil.h"
 #include "ulib/platformutil.h"
+#include "ulib/threadutil.h"
 
 #include <GL/glx.h>
 #include <GL/glext.h>
@@ -41,10 +42,9 @@ struct SDL_Window {
 
 static SDL_Window xContext;
 
-// events pushed by app (possibly from other threads) via SDL_PushEvent/SDL_PeepEvents
-static std::mutex eventQueueMutex;
-static std::deque<SDL_Event> eventQueue;
-static std::deque< std::function<void()> > taskQueue;  // also protected by eventQueueMutex
+// tasks and events pushed by app (possibly from other threads) via platformRunOnAppThread() and
+//  SDL_PushEvent/SDL_PeepEvents; events are queued as tasks so everything is run in order
+static ThreadSafeQueue< std::function<void()> > taskQueue;
 static std::thread::id mainThreadId;
 static void (*eventHandler)(SDL_Event*) = NULL;
 
@@ -137,6 +137,7 @@ static void updateWinGeom()
 
 void PLATFORM_WakeEventLoop(void)
 {
+  if(!xContext.dpy || !xContext.win) { return; }  // before platformInit(): tasks wait for main loop
   XEvent event = { ClientMessage };
   event.xclient.window = xContext.win;
   event.xclient.format = 32; // Data is 32-bit longs
@@ -259,10 +260,8 @@ void SDL_GL_SwapWindow(SDL_Window* win)
 int SDL_PeepEvents(SDL_Event* events, int numevents, SDL_eventaction action, Uint32 minType, Uint32 maxType)
 {
   if(action != SDL_ADDEVENT) return 0;
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    eventQueue.insert(eventQueue.end(), events, events + numevents);
-  }
+  for(int ii = 0; ii < numevents; ++ii)
+    taskQueue.push_back([event = events[ii]]() mutable { if(eventHandler) { eventHandler(&event); } });
   if(std::this_thread::get_id() != mainThreadId)
     PLATFORM_WakeEventLoop();
   return numevents;
@@ -275,34 +274,17 @@ int SDL_PushEvent(SDL_Event* event)
 
 void platformRunOnAppThread(std::function<void()> fn)
 {
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    taskQueue.push_back(std::move(fn));
-  }
+  taskQueue.push_back(std::move(fn));
   if(std::this_thread::get_id() != mainThreadId)
     PLATFORM_WakeEventLoop();
 }
 
-// dispatch without holding lock, since handler may push events or enter nested event loop
-static bool dispatchQueuedEvent()
+// run w/o holding lock (pop_front() releases it), since task may push events or enter nested event loop
+static bool runQueuedTask()
 {
-  SDL_Event event;
   std::function<void()> task;
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    if(!taskQueue.empty()) {
-      task = std::move(taskQueue.front());
-      taskQueue.pop_front();
-    }
-    else if(!eventQueue.empty()) {
-      event = eventQueue.front();
-      eventQueue.pop_front();
-    }
-    else
-      return false;
-  }
-  if(task) { task(); }
-  else if(eventHandler) { eventHandler(&event); }
+  if(!taskQueue.pop_front(task)) { return false; }
+  task();
   return true;
 }
 
@@ -1213,12 +1195,12 @@ bool platformProcessEvents(bool wait)
   for(;;) {
     bool any = false;
     // as before: each X event is handled before the next is read (so, e.g., SDL_GetModState() is current)
-    while(dispatchQueuedEvent()) { any = true; }
+    while(runQueuedTask()) { any = true; }
     while(XPending(xContext.dpy)) {
       XEvent xevent = {};
       XNextEvent(xContext.dpy, &xevent);
       processX11Event(&xevent);
-      while(dispatchQueuedEvent()) {}
+      while(runQueuedTask()) {}
       any = true;
     }
     // done here (instead of on every ConfigureNotify) so window state and size are consistent

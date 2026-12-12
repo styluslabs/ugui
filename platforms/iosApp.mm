@@ -24,6 +24,7 @@
 #include "ugui/platforms/iosApp.h"
 #include "ulib/stringutil.h"
 #include "ulib/platformutil.h"
+#include "ulib/threadutil.h"
 
 #define LOGE PLATFORM_LOG
 
@@ -44,10 +45,9 @@ struct SDL_Window {
 
 static SDL_Window sdlWin;
 
-// events pushed by UIKit callbacks or app (possibly from other threads) via SDL_PushEvent/SDL_PeepEvents
-static std::mutex eventQueueMutex;
-static std::deque<SDL_Event> eventQueue;
-static std::deque< std::function<void()> > taskQueue;  // also protected by eventQueueMutex
+// tasks and events pushed by UIKit callbacks or app (possibly from other threads) via platformRunOnAppThread()
+//  and SDL_PushEvent/SDL_PeepEvents; events are queued as tasks so everything is run in order
+static ThreadSafeQueue< std::function<void()> > taskQueue;
 static void (*eventHandler)(SDL_Event*) = NULL;
 static CFRunLoopRef mainRunLoop = NULL;
 static CFRunLoopSourceRef wakeSource = NULL;  // signaled to make CFRunLoopRunInMode return
@@ -64,10 +64,8 @@ void PLATFORM_WakeEventLoop()
 int SDL_PeepEvents(SDL_Event* events, int numevents, SDL_eventaction action, Uint32 minType, Uint32 maxType)
 {
   if(action != SDL_ADDEVENT) return 0;
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    eventQueue.insert(eventQueue.end(), events, events + numevents);
-  }
+  for(int ii = 0; ii < numevents; ++ii)
+    taskQueue.push_back([event = events[ii]]() mutable { if(eventHandler) { eventHandler(&event); } });
   // wake even if on main thread, since we might be in CFRunLoopRunInMode (e.g. called from dispatch block)
   PLATFORM_WakeEventLoop();
   return numevents;
@@ -80,33 +78,16 @@ int SDL_PushEvent(SDL_Event* event)
 
 void platformRunOnAppThread(std::function<void()> fn)
 {
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    taskQueue.push_back(std::move(fn));
-  }
+  taskQueue.push_back(std::move(fn));
   PLATFORM_WakeEventLoop();
 }
 
-// dispatch without holding lock, since handler may push events or enter nested event loop
-static bool dispatchQueuedEvent()
+// run w/o holding lock (pop_front() releases it), since task may push events or enter nested event loop
+static bool runQueuedTask()
 {
-  SDL_Event event;
   std::function<void()> task;
-  {
-    std::lock_guard<std::mutex> lock(eventQueueMutex);
-    if(!taskQueue.empty()) {
-      task = std::move(taskQueue.front());
-      taskQueue.pop_front();
-    }
-    else if(!eventQueue.empty()) {
-      event = eventQueue.front();
-      eventQueue.pop_front();
-    }
-    else
-      return false;
-  }
-  if(task) { task(); }
-  else if(eventHandler) { eventHandler(&event); }
+  if(!taskQueue.pop_front(task)) { return false; }
+  task();
   return true;
 }
 
@@ -127,7 +108,7 @@ bool platformProcessEvents(bool wait)
     bool any = false;
     // handle pending run loop sources (touches, etc.) without blocking
     while(CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, TRUE) == kCFRunLoopRunHandledSource) { any = true; }
-    while(dispatchQueuedEvent()) { any = true; }
+    while(runQueuedTask()) { any = true; }
     if(any || !wait) { break; }
     // block until a source is handled (PLATFORM_WakeEventLoop() signals wakeSource)
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1000, TRUE);
