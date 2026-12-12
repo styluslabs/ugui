@@ -6,7 +6,8 @@
 // - input: WM_POINTER (Win 8+) for mouse, touch, and pen (w/ GetPointerPenInfoHistory for all pen points);
 //   plain WM_MOUSE* fallback if WM_POINTER not available
 // - rendering: WGL (OpenGL 3.3 core) or software (app draws to platformGetSWFramebuffer(), we blit w/ GDI)
-// - app must load GL functions itself (e.g. gladLoadGL()) after platformInit() if USE_GL is still set
+// - GL functions are loaded w/ glad (app must link nanovgXC/glad/glad.c), so app can use GL if USE_GL is still
+//   set after platformInit()
 // - no app-specific code here
 // refs:
 // - https://github.com/blender/blender/blob/main/intern/ghost/intern/GHOST_SystemWin32.cc
@@ -29,6 +30,7 @@
 #include "ulib/stringutil.h"
 #include "ulib/platformutil.h"
 #include "ulib/threadutil.h"
+#include "nanovgXC/glad/glad.h"
 
 #define LOGE PLATFORM_LOG
 
@@ -262,6 +264,20 @@ int SDL_GetDisplayBounds(int display, SDL_Rect* rect)
   if(display < 0 || display >= int(mons.size())) { return -1; }
   const RECT& r = mons[display].second.rc;
   *rect = SDL_Rect{int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)};
+  return 0;
+}
+
+// nominal DPI: physical size (EDID) is unreliable and DPI reported by Windows is 96*<scaling factor> (72, 96,
+//  and 120 are common garbage values); in any case, desktop displays are viewed from further away than mobile
+//  devices, so we assume 12 in display width (long side)
+int SDL_GetDisplayDPI(int displayIndex, float* ddpi, float* hdpi, float* vdpi)
+{
+  SDL_Rect r = {0, 0, 0, 0};
+  if(SDL_GetDisplayBounds(displayIndex, &r) != 0 || r.w <= 0) { return -1; }
+  float dpi = std::max(r.w, r.h)/12.0f;
+  if(ddpi) { *ddpi = dpi; }
+  if(hdpi) { *hdpi = dpi; }
+  if(vdpi) { *vdpi = dpi; }
   return 0;
 }
 
@@ -1084,6 +1100,12 @@ static HGLRC initWGL(HINSTANCE hinst, PlatformConfig& cfg)
   if(!ctx) { LOGE("wglCreateContextAttribsARB() failed\n"); return NULL; }
   if(!wglMakeCurrent(winCtx.hdc, ctx)) {
     LOGE("wglMakeCurrent() failed\n");
+    wglDeleteContext(ctx);
+    return NULL;
+  }
+  if(!gladLoadGL()) {
+    LOGE("gladLoadGL() failed\n");
+    wglMakeCurrent(NULL, NULL);
     wglDeleteContext(ctx);
     return NULL;
   }

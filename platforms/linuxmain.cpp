@@ -15,6 +15,7 @@
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xrandr.h>
 #include <climits>
+#include <algorithm>
 #include <mutex>
 #include <deque>
 #include <thread>
@@ -240,6 +241,20 @@ int SDL_GetDisplayBounds(int display, SDL_Rect* rect)
   auto mons = getMonitors(xContext.dpy);
   if(display < 0 || display >= int(mons.size())) { return -1; }
   *rect = mons[display];
+  return 0;
+}
+
+// nominal DPI: physical size from XRandR is often wrong (e.g. faked as 96 dpi) and Xft.dpi is often unset;
+//  in any case, desktop displays are viewed from further away than mobile devices, so we assume 12 in display
+//  width (long side)
+int SDL_GetDisplayDPI(int displayIndex, float* ddpi, float* hdpi, float* vdpi)
+{
+  SDL_Rect r = {0, 0, 0, 0};
+  if(SDL_GetDisplayBounds(displayIndex, &r) != 0 || r.w <= 0) { return -1; }
+  float dpi = std::max(r.w, r.h)/12.0f;
+  if(ddpi) { *ddpi = dpi; }
+  if(hdpi) { *hdpi = dpi; }
+  if(vdpi) { *vdpi = dpi; }
   return 0;
 }
 
