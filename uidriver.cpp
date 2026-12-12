@@ -2,6 +2,8 @@
 #include "widgets.h"
 #include "textedit.h"
 #include "ulib/stringutil.h"
+#include "ulib/fileutil.h"
+#include "usvg/svgwriter.h"
 #include <algorithm>
 #include <cstring>
 
@@ -237,6 +239,18 @@ std::string UiDriver::dump(Widget* root, int flags) const
   if(root)
     dumpNode(root->node, 0, flags, gui->hoveredWidget, out);
   return out;
+}
+
+bool UiDriver::saveLayoutSvg(Window* win, const char* path)
+{
+  FileStream strm(path, "wb");
+  if(!win || !strm.is_open()) { return false; }
+  SvgWriter::DEBUG_CSS_STYLE = true;
+  SvgWriter::save(win->documentNode(), strm);
+  SvgWriter::DEBUG_CSS_STYLE = false;
+  if(!strm.close()) { return false; }
+  PLATFORM_LOG("Post-layout SVG written to %s\n", path);
+  return true;
 }
 
 Window* UiDriver::modal() const
@@ -696,6 +710,14 @@ void UiDriver::pollCommands()
       reply("ok", autoDump ? dump(topWindow(), 0) : "");
     return;
   }
+  if(!layoutSvgPath.empty()) {
+    // commands run from poll(), so a layout (full, w/ debugLayout set) has run since layoutsvg command
+    bool ok = saveLayoutSvg(topWindow(), layoutSvgPath.c_str());
+    SvgGui::debugLayout = false;
+    reply(ok ? "ok" : "error: unable to write " + layoutSvgPath);
+    layoutSvgPath.clear();
+    return;
+  }
   if(waitUntil) {
     Timestamp now = mSecSinceEpoch();
     if(!waitQuery.empty()) {
@@ -779,6 +801,8 @@ static const char* commandHelp =
     "  field:Label):\n"
     "  dump [all] [bounds] [hidden] - top window (or all windows)\n"
     "  find <query> - dump of matching widget\n"
+    "  layoutsvg <file.svg> - write top window's SVG after a full layout, w/ layout:ltwh (rect from layout) and\n"
+    "    computed styles as attributes\n"
     "  click <query> - press and release (w/o motion, like a tap)\n"
     "  hover <query> - mouse motion to widget\n"
     "  type <query> <text> [append] - replaces text unless append; \\n in quoted arg sends Return key\n"
@@ -869,6 +893,11 @@ void UiDriver::runCommand(const std::string& line)
     Widget* w = find(args[1]);
     if(w) reply("ok", dump(w, DUMP_BOUNDS));
     else reply("error: not found");
+  }
+  else if(cmd == "layoutsvg" && nargs == 1) {
+    SvgGui::debugLayout = true;  // full layout w/ layout:ltwh attributes
+    layoutSvgPath = args[1];
+    PLATFORM_WakeEventLoop();
   }
   else if(cmd == "click" && nargs == 1)
     actionDone(click(args[1]));

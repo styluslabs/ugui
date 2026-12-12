@@ -32,6 +32,10 @@ public:
   std::string dump(Widget* root, int flags = DUMP_BOUNDS) const;
   // all windows (topmost modal last)
   std::string dumpAll(int flags = DUMP_BOUNDS) const;
+  // debug layout SVG: write win's SVG (w/ computed styles as attributes) to path; layout:ltwh attributes w/ the
+  //  rect from layout are present on widgets laid out w/ SvgGui::debugLayout set (which also forces a full
+  //  layout), so set it, run layout, then call this and clear it (the layoutsvg command does this)
+  static bool saveLayoutSvg(Window* win, const char* path);
   // modal window, if any, otherwise main window
   Window* topWindow() const;
   Window* modal() const;
@@ -152,6 +156,7 @@ private:
   std::string waitQuery;  // wait / waitgone
   bool waitGone = false;
   Timestamp waitUntil = 0;  // also for sleep
+  std::string layoutSvgPath;  // layoutsvg: written on next poll (after layout w/ debugLayout set)
   struct AppCommand { std::string name; std::string help; CommandFn fn; };
   std::vector<AppCommand> appCommands;
   int pendingAppCmd = -1;  // index of app command returning CMD_PENDING

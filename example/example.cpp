@@ -1,10 +1,10 @@
 #include <fstream>
 #include "usvg/svgpainter.h"
 #include "usvg/svgparser.h"
-#include "usvg/svgwriter.h"
 #include "ugui/svggui.h"
 #include "ugui/widgets.h"
 #include "ugui/textedit.h"
+#include "ugui/uidriver.h"
 
 #if PLATFORM_WIN
 #define WIN32_LEAN_AND_MEAN
@@ -346,12 +346,7 @@ int SDL_main(int argc, char* argv[])
     painter->deviceRect = Rect::wh(fbWidth, fbHeight);
     Rect dirty = gui->layoutAndDraw(painter);
     if(SvgGui::debugLayout) {
-      XmlStreamWriter xmlwriter;
-      SvgWriter::DEBUG_CSS_STYLE = true;
-      SvgWriter(xmlwriter).serialize(win->modalOrSelf()->documentNode());
-      SvgWriter::DEBUG_CSS_STYLE = false;
-      xmlwriter.saveFile("debug_layout.svg");
-      PLATFORM_LOG("Post-layout SVG written to debug_layout.svg\n");
+      UiDriver::saveLayoutSvg(win->modalOrSelf(), "debug_layout.svg");
       SvgGui::debugLayout = false;
     }
     if(!dirty.isValid())
