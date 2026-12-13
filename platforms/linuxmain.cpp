@@ -15,6 +15,7 @@
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xrandr.h>
 #include <climits>
+#include <clocale>
 #include <algorithm>
 #include <mutex>
 #include <deque>
@@ -1068,7 +1069,9 @@ static void processX11Event(XEvent* xevent)
       buff.resize(count + 1, '\0');
       count = Xutf8LookupString(xContext.ic, &xevent->xkey, (char*)buff.data(), buff.size(), NULL, &status);
     }
-    if((status != XLookupChars && status != XLookupBoth) || buff[0] < 0x20 || buff[0] == 0x7F) { break; }
+    // char is signed on x86, so cast for the control char check, else UTF-8 lead bytes (>= 0x80) are dropped
+    uint8_t c0 = uint8_t(buff[0]);
+    if((status != XLookupChars && status != XLookupBoth) || c0 < 0x20 || c0 == 0x7F) { break; }
     // can't blindly split UTF-8 string, so just print error for now
     if(count > SDL_TEXTINPUTEVENT_TEXT_SIZE - 1)
       LOGE("Input string too long!!!");
@@ -1431,7 +1434,9 @@ PlatformWindow* platformInit(PlatformConfig& cfg)
     }
   }
 
-  // setup input context for keyboard input
+  // setup input context for keyboard input; use the user's locale (not the default "C") for XIM, so input
+  //  method servers (ibus, fcitx) and locale specific Compose files can be used (as done by GLFW)
+  if(strcmp(setlocale(LC_CTYPE, NULL), "C") == 0) { setlocale(LC_CTYPE, ""); }
   XSetLocaleModifiers("");
   XIM xIM = XOpenIM(xDpy, 0, 0, 0);
   if(!xIM) {
