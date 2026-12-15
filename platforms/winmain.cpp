@@ -1001,6 +1001,7 @@ void platformPresent()
 #define WGL_CONTEXT_MINOR_VERSION_ARB     0x2092
 #define WGL_CONTEXT_PROFILE_MASK_ARB      0x9126
 #define WGL_CONTEXT_CORE_PROFILE_BIT_ARB  0x00000001
+#define WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB  0x00000002
 
 typedef BOOL (WINAPI *PtrWglChoosePixelFormatARB)(HDC, const int*, const FLOAT*, UINT, int*, UINT*);
 typedef HGLRC (WINAPI *PtrWglCreateContextAttribsARB)(HDC, HGLRC, const int*);
@@ -1029,10 +1030,13 @@ static int wglPixelAttribs[] = {
   0
 };
 
+// compatibility profile: w/ core profile, Intel's GL driver presents on a driver thread and the next GL call
+//  that has to wait for it busy-waits (SetEvent loop, ~1 CPU core at 60 fps w/ vsync); w/ compatibility profile,
+//  SwapBuffers waits for the present itself (sleeping), as other drivers do (core profile still used elsewhere)
 static const int wglContextAttribs[] = {
   WGL_CONTEXT_MAJOR_VERSION_ARB, 3,
   WGL_CONTEXT_MINOR_VERSION_ARB, 3,
-  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
   0
 };
 
