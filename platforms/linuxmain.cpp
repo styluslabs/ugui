@@ -54,7 +54,7 @@ void platformSetEventHandler(void (*fn)(SDL_Event*)) { eventHandler = fn; }
 
 static struct {
   Atom absX, absY, absP, tiltX, tiltY,
-      clipboard, PRIMARY, imagePng, sdlSel, Incr, UTF8_STRING, STRING, COMPOUND_TEXT, C_STRING, TARGETS,
+      clipboard, PRIMARY, sdlSel, Incr, UTF8_STRING, STRING, COMPOUND_TEXT, C_STRING, TARGETS,
       xdndEnter, xdndPosition, xdndStatus, xdndActionCopy, xdndDrop, xdndFinished, xdndSelection, textUriList;
 } XAtoms;
 
@@ -150,6 +150,9 @@ void PLATFORM_WakeEventLoop(void)
 
 // SDL
 static std::string currClipboard;
+// formats besides text set by platformSetClipboard(); data is generated on first request and cached
+struct X11ClipboardFormat { Atom atom; std::function<std::string()> data; std::string cache; bool cached; };
+static std::vector<X11ClipboardFormat> clipboardFormats;
 
 Uint32 SDL_GetTicks()
 {
@@ -170,8 +173,16 @@ SDL_bool SDL_HasClipboardText()
 int SDL_SetClipboardText(const char* text)
 {
   currClipboard = text;
+  clipboardFormats.clear();
   XSetSelectionOwner(xContext.dpy, XAtoms.clipboard, xContext.win, CurrentTime);
   return 0;
+}
+
+void platformSetClipboard(const char* text, std::vector<PlatformClipboardFormat> formats)
+{
+  SDL_SetClipboardText(text);
+  for(PlatformClipboardFormat& fmt : formats)
+    clipboardFormats.push_back({XInternAtom(xContext.dpy, fmt.mimeType.c_str(), False), std::move(fmt.data), "", false});
 }
 
 void SDL_free(void* mem) { free(mem); }
@@ -601,16 +612,43 @@ static void processXinput2Event(XGenericEventCookie* cookie)
   }
 }
 
-static int reqClipboardText = 0;
-typedef void (*ClipboardCallback_t)(const unsigned char* buff, size_t len, int is_image);
-static ClipboardCallback_t clipboardCallback = NULL;
+// clipboard request (platformRequestClipboard()): targets (MIME types; UTF8_STRING for "text/plain") are tried in
+//  order; reqTargetIdx is index of current request, or -1 if none in progress
+static std::vector<std::string> reqMimeTypes;
+static std::vector<Atom> reqTargets;
+static int reqTargetIdx = -1;
+static std::string recvMimeType;  // MIME type of INCR transfer in progress
+static PlatformClipboardCallback clipboardCallback;
 
-static void clipboardFromBuffer(const unsigned char* buff, size_t len, int is_image)
+static void clipboardFromBuffer(const unsigned char* buff, size_t len, const std::string& mimeType)
 {
-  if(!is_image)
-    currClipboard.assign((const char*)buff, len);
+  if(mimeType == "text/plain")
+    currClipboard.assign((const char*)buff, len);  // for SDL_GetClipboardText()
   if(clipboardCallback)
-    clipboardCallback(buff, len, is_image);
+    clipboardCallback(buff, len, mimeType.c_str());
+}
+
+// MIME type for data type returned by clipboard owner, or empty if not one of the requested types - note that
+//  some owners (e.g. xclip) return what they have regardless of the requested target, so we can't assume the
+//  data is the type requested
+static std::string requestedMimeType(Atom type)
+{
+  if(type == XAtoms.STRING) { type = XAtoms.UTF8_STRING; }
+  for(size_t ii = 0; ii < reqTargets.size(); ++ii) {
+    if(reqTargets[ii] == type)
+      return reqMimeTypes[ii];
+  }
+  return "";
+}
+
+// request next target in reqTargets if any; returns false if no more
+static bool requestNextTarget(Display* display, Window window)
+{
+  if(reqTargetIdx < 0 || reqTargetIdx + 1 >= int(reqTargets.size()))
+    return false;
+  ++reqTargetIdx;
+  XConvertSelection(display, XAtoms.clipboard, reqTargets[reqTargetIdx], XAtoms.sdlSel, window, CurrentTime);
+  return true;
 }
 
 // This should be moved to a separate file and std::vector used instead of our manual attempt
@@ -629,11 +667,11 @@ static void processClipboardXEvent(XEvent* xevent)
   if(xevent->type == SelectionNotify) {
     Display* display = xevent->xselection.display;
     Window window = xevent->xselection.requestor;
-    // if request for PNG failed, try text ... some applications (e.g. SDL!) don't copy requested target type
-    //  to reply, so we use our own flag
-    if(xevent->xselection.property == None && reqClipboardText)   //xevent->xselection.target == XAtoms.imagePng)
-      XConvertSelection(display, XAtoms.clipboard, XAtoms.UTF8_STRING, XAtoms.sdlSel, window, CurrentTime);
-    else if(xevent->xselection.property == XAtoms.sdlSel) {
+    // if request failed, try next target ... some applications (e.g. SDL!) don't copy requested target type
+    //  to reply, so we track the request ourselves
+    if(xevent->xselection.property == None && requestNextTarget(display, window))
+      return;
+    if(xevent->xselection.property == XAtoms.sdlSel) {
       // delete property = True needed for INCR to send next chunk
       if(XGetWindowProperty(display, window, XAtoms.sdlSel, 0, INT_MAX/4, True,
           AnyPropertyType, &seln_type, &seln_format, &nbytes, &overflow, &src) == Success) {
@@ -643,13 +681,22 @@ static void processClipboardXEvent(XEvent* xevent)
           nbuff = 0;
           cbuff = 1<<20;
           buff = (unsigned char*)malloc(cbuff);
+          // type of data is given by chunks
+          recvMimeType = reqTargetIdx >= 0 ? reqMimeTypes[reqTargetIdx] : "";
         }
-        else if((seln_type == XAtoms.imagePng || seln_type == XAtoms.UTF8_STRING) && nbytes && src)
-          clipboardFromBuffer(src, nbytes, seln_type == XAtoms.imagePng);  // does not require null term.
+        else {
+          std::string mimeType = requestedMimeType(seln_type);
+          if(mimeType.empty() && requestNextTarget(display, window)) {  // got data of unwanted type
+            XFree(src);
+            return;
+          }
+          if(!mimeType.empty() && nbytes && src)
+            clipboardFromBuffer(src, nbytes, mimeType);  // does not require null term.
+        }
         XFree(src);
       }
     }
-    reqClipboardText = 0;
+    reqTargetIdx = -1;
   }
   else if(buff && xevent->type == PropertyNotify && xevent->xproperty.atom == XAtoms.sdlSel
       && xevent->xproperty.state == PropertyNewValue) {
@@ -668,7 +715,10 @@ static void processClipboardXEvent(XEvent* xevent)
         nbuff += nbytes;
       }
       else if(nbuff) {
-        clipboardFromBuffer(buff, nbuff, seln_type == XAtoms.imagePng);
+        // use type of final (empty) chunk if it is a requested type
+        std::string mimeType = requestedMimeType(seln_type);
+        if(!mimeType.empty() || !recvMimeType.empty())
+          clipboardFromBuffer(buff, nbuff, mimeType.empty() ? recvMimeType : mimeType);
         free(buff);
         buff = NULL;
         nbuff = 0;
@@ -683,7 +733,6 @@ static int linuxInitTablet(Display* xDisplay, Window xWindow)
 {
   XAtoms.clipboard = XInternAtom(xDisplay, "CLIPBOARD", 0);
   XAtoms.PRIMARY = XInternAtom(xDisplay, "PRIMARY", 0);
-  XAtoms.imagePng = XInternAtom(xDisplay, "image/png", 0);
   XAtoms.sdlSel = XInternAtom(xDisplay, "IMAGE_SELECTION", 0);
   XAtoms.Incr = XInternAtom(xDisplay, "INCR", 0);
   XAtoms.UTF8_STRING = XInternAtom(xDisplay, "UTF8_STRING", 0);
@@ -728,23 +777,38 @@ static int linuxInitTablet(Display* xDisplay, Window xWindow)
 // * https://stackoverflow.com/questions/27378318/c-get-string-from-clipboard-on-linux/44992938#44992938
 // * https://github.com/glfw/glfw/blob/master/src/x11_window.c
 
-// X11 clipboard is async: request contents (PNG image preferred, else UTF-8 text) from owner; callback is
-//  called with contents when received (SDL_GetClipboardText() will also return text after this)
-int requestClipboard(SDL_Window* sdlwin, ClipboardCallback_t callback)
+// request clipboard from owner w/ types set by platformRequestClipboard() - also called when window gains focus
+static void requestClipboard()
 {
-  clipboardCallback = callback;
+  if(reqTargets.empty())
+    return;
   Window owner = XGetSelectionOwner(xContext.dpy, XAtoms.clipboard);
   if(owner == None || owner == xContext.win)
-    return 0;
-  reqClipboardText = 1;
+    return;
+  reqTargetIdx = 0;
   // XConvertSelection is asynchronous - we have to wait for SelectionNotify message
-  XConvertSelection(xContext.dpy, XAtoms.clipboard, XAtoms.imagePng, XAtoms.sdlSel, xContext.win, CurrentTime);
-  return 1;
+  XConvertSelection(xContext.dpy, XAtoms.clipboard, reqTargets[0], XAtoms.sdlSel, xContext.win, CurrentTime);
+}
+
+void platformRequestClipboard(std::vector<std::string> mimeTypes, PlatformClipboardCallback callback)
+{
+  clipboardCallback = std::move(callback);
+  reqMimeTypes = std::move(mimeTypes);
+  reqTargets.clear();
+  for(const std::string& type : reqMimeTypes)
+    reqTargets.push_back(type == "text/plain" ? XAtoms.UTF8_STRING : XInternAtom(xContext.dpy, type.c_str(), False));
+  requestClipboard();
 }
 
 void processSelectionRequest(XSelectionRequestEvent* xse)
 {
-  Atom selAtoms[] = {XAtoms.TARGETS, XAtoms.UTF8_STRING, XAtoms.STRING, XAtoms.COMPOUND_TEXT, XAtoms.C_STRING};
+  const Atom textAtoms[] = {XAtoms.UTF8_STRING, XAtoms.STRING, XAtoms.COMPOUND_TEXT, XAtoms.C_STRING};
+  std::vector<Atom> selAtoms = {XAtoms.TARGETS};
+  for(const X11ClipboardFormat& fmt : clipboardFormats)
+    selAtoms.push_back(fmt.atom);
+  selAtoms.insert(selAtoms.end(), std::begin(textAtoms), std::end(textAtoms));
+  auto fmtIt = std::find_if(clipboardFormats.begin(), clipboardFormats.end(),
+      [&](const X11ClipboardFormat& fmt){ return fmt.atom == xse->target; });
 
   if(xse->property == None) { xse->property = xse->target; }
 
@@ -757,19 +821,35 @@ void processSelectionRequest(XSelectionRequestEvent* xse)
   nxe.xselection.target = xse->target;
   nxe.xselection.time = xse->time;
 
-  if(xse->target == XAtoms.TARGETS) {
-    XChangeProperty(xContext.dpy, xse->requestor, xse->property, XA_ATOM,
-        32, PropModeReplace, (const uint8_t *)selAtoms, sizeof(selAtoms)/sizeof(selAtoms[0]));
-  }
-  else if(std::find(std::begin(selAtoms), std::end(selAtoms), xse->target) != std::end(selAtoms)) {
-    if(xse->selection == XAtoms.clipboard) {  // XAtoms.PRIMARY
-      XChangeProperty(xContext.dpy, xse->requestor, xse->property, xse->target,
-          8, PropModeReplace, (const uint8_t*)currClipboard.c_str(), int(currClipboard.size()));
+  // max data we can send in a single property (we don't support INCR for sending)
+  long maxreq = XExtendedMaxRequestSize(xContext.dpy);
+  size_t maxbytes = size_t(maxreq > 0 ? maxreq : XMaxRequestSize(xContext.dpy))*4 - 1024;
+  auto sendData = [&](const std::string& data) {
+    if(data.empty() || data.size() > maxbytes) {
+      nxe.xselection.property = None;
+      return;
     }
+    XChangeProperty(xContext.dpy, xse->requestor, xse->property, xse->target,
+        8, PropModeReplace, (const uint8_t*)data.data(), int(data.size()));
+  };
+
+  if(xse->selection != XAtoms.clipboard)  // XAtoms.PRIMARY not supported
+    nxe.xselection.property = None;
+  else if(xse->target == XAtoms.TARGETS) {
+    XChangeProperty(xContext.dpy, xse->requestor, xse->property, XA_ATOM,
+        32, PropModeReplace, (const uint8_t *)selAtoms.data(), int(selAtoms.size()));
   }
-  else {
+  else if(fmtIt != clipboardFormats.end()) {
+    if(!fmtIt->cached) {  // generate on first request
+      fmtIt->cache = fmtIt->data ? fmtIt->data() : std::string();
+      fmtIt->cached = true;
+    }
+    sendData(fmtIt->cache);
+  }
+  else if(std::find(std::begin(textAtoms), std::end(textAtoms), xse->target) != std::end(textAtoms))
+    sendData(currClipboard);
+  else
     nxe.xselection.property = None;  // not a supported target
-  }
   XSendEvent(xContext.dpy, xse->requestor, 0, 0, &nxe);
   XFlush(xContext.dpy);
 }
@@ -1031,7 +1111,7 @@ static void processX11Event(XEvent* xevent)
     break;
   }
   case FocusIn:
-    requestClipboard(&xContext, clipboardCallback);  // X11 clipboard request is async, so load immediately
+    requestClipboard();  // X11 clipboard request is async, so load immediately
   case FocusOut:
   {
     static bool hasFocus = false;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <functional>
+#include <vector>
 class Image;
 
 // Platform layer API - implemented by single-file platform layers (linuxmain.cpp, platforms/winmain.cpp, etc.)
@@ -80,6 +81,21 @@ void platformSetTimer(int64_t when, uint32_t eventType);
 // linuxmain.cpp: window icon (X11 _NET_WM_ICON) for taskbars that don't use .desktop file icon (or if no .desktop
 //  file is installed); one image per size, RGBA, not premultiplied.  Other platforms use the app/exe icon
 void platformSetWindowIcon(const Image* images, int count);
+
+// clipboard w/ formats besides text, identified by MIME type (e.g. "image/png"; backends map to native names);
+//  text is offered as w/ SDL_SetClipboardText() (which offers only text).  Implemented by linuxmain.cpp only so far
+// - data() is called only when another app requests the format and returns empty string if not available; result
+//  is cached until clipboard is set again.  It may be called at any time while we own the clipboard (including at
+//  shutdown on some platforms) and possibly from a thread other than the app thread, so it must be thread-safe and
+//  should not reference app state that can change (e.g. capture a copy of the content to be rendered)
+struct PlatformClipboardFormat { std::string mimeType; std::function<std::string()> data; };
+void platformSetClipboard(const char* text, std::vector<PlatformClipboardFormat> formats);
+// request clipboard contents from another app, w/ mimeTypes in order of preference ("text/plain" for text); callback
+//  is called w/ the data and its MIME type, either before this returns or later (e.g. X11, where the request is
+//  async; linuxmain.cpp also repeats the request each time the window gains focus); callback is not called if no
+//  other app owns the clipboard or none of the types are available; callback is called on the app thread
+typedef std::function<void(const unsigned char* data, size_t len, const char* mimeType)> PlatformClipboardCallback;
+void platformRequestClipboard(std::vector<std::string> mimeTypes, PlatformClipboardCallback callback);
 #endif
 
 #ifdef __ANDROID__
