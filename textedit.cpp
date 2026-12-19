@@ -1105,6 +1105,10 @@ SpinBox* createTextSpinBox(real val, real inc, real min, real max, const char* f
       textEdit->sdlEvent(gui, event);  // forward event to clear focus
       return true;
     }
+    // apply typed value when focus is lost (e.g. by tapping another field - on mobile, Enter is rarely used);
+    //  SpinBox's handler (which runs after this one) then resets text to value, so invalid text is reverted
+    if(event->type == SvgGui::FOCUS_LOST)
+      spinBox->updateValueFromText(textEdit->text().c_str());  // and continue to other handlers
     else if(stepdigits && event->type == SDL_KEYDOWN &&
         (event->key.keysym.sym == SDLK_UP || event->key.keysym.sym == SDLK_DOWN)) {
       // find units of digit in front of cursor
