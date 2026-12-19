@@ -853,6 +853,11 @@ void iosPlatform_setStatusBarStyle(int lightContent)
   [viewCtrl setNeedsStatusBarAppearanceUpdate];
 }
 
+void iosPlatform_setIdleTimerDisabled(int disabled)
+{
+  [UIApplication sharedApplication].idleTimerDisabled = disabled ? YES : NO;
+}
+
 void iosPlatform_setOpenURLHandler(int (*handler)(void* nsurl))
 {
   openURLHandler = handler;

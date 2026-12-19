@@ -15,6 +15,9 @@ void iosPlatform_setStatusBarStyle(int lightContent);
 // handler for application:openURL:options: (called w/ bridged NSURL*); returns nonzero if URL handled; if a
 //  URL is received before handler is set, it is passed to handler when set
 void iosPlatform_setOpenURLHandler(int (*handler)(void* nsurl));
+// disabled != 0: keep screen on (no auto-lock) while app is in foreground (UIApplication.idleTimerDisabled), e.g.
+//  for UI automation of dev builds
+void iosPlatform_setIdleTimerDisabled(int disabled);
 
 #ifdef __cplusplus
 }
