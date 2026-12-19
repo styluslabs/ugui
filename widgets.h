@@ -145,7 +145,7 @@ class ComboBox : public Widget
 {
 public:
   ComboBox(SvgNode* n, const std::vector<std::string>& _items = {});
-  void setText(const char* s) { currText = s; comboText->setText(s); }
+  void setText(const char* s) override { currText = s; comboText->setText(s); }
   const char* text() const { return currText.c_str(); }
   int index() const { return currIndex; }
   void setIndex(int idx);
