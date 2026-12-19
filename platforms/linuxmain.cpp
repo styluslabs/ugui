@@ -1144,7 +1144,8 @@ static void processX11Event(XEvent* xevent)
       XSendEvent(xContext.dpy, dragSource, False, NoEventMask, &reply);
       break;
     }
-    // fall-through to handle clipboard
+    processClipboardXEvent(xevent);  // clipboard contents requested by requestClipboard()
+    break;
   case PropertyNotify:
     if(xevent->xproperty.window == xContext.win && (xevent->xproperty.atom == WinStateAtoms.NET_WM_STATE
         || xevent->xproperty.atom == WinStateAtoms.NET_FRAME_EXTENTS)) {
