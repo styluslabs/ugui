@@ -1567,8 +1567,8 @@ bool SvgGui::sdlMouseEvent(SDL_Event* event)
     p = Point(event->motion.x, event->motion.y);
   }
   else if(event->type == SDL_MOUSEWHEEL) {
-#if !PLATFORM_WIN && !PLATFORM_EMSCRIPTEN
-    // on Windows and in browser, platform sends wheel in 1/120 units (SDL threw away resolution on Windows)
+#if !PLATFORM_WIN && !PLATFORM_EMSCRIPTEN && !PLATFORM_OSX
+    // on Windows, macOS, and in browser, platform sends wheel in 1/120 units (SDL threw away resolution on Windows)
     event->wheel.x *= 120;
     event->wheel.y *= 120;
 #endif
